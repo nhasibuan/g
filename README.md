@@ -1,61 +1,113 @@
 # HOKKY V5 HEDGE
 
-This repository contains a single-file MetaTrader 4 Expert Advisor, `g.mq4`, for an ATR-based hedge-grid strategy on XAU/USD (Gold). It is not a turnkey trading system and should be treated as an experimental trading bot requiring strict validation on demo accounts before any live deployment.
+This repository contains a single-file MetaTrader 4 Expert Advisor, `g.mq4`, for an ATR-based hedged-grid strategy on XAU/USD (Gold). The original source file `g.mq4` is preserved unchanged in the repository; this README has been expanded with verification notes, an adversarial/failure review, a concise SWOT analysis, and a practical cleanup / hardening plan. A cleaned/refactor will be prepared as a separate file only after confirmation (see "Next steps").
 
-## What the EA does
+## What the EA does (short)
 
-The EA is designed to manage a hedged grid in a non-netting (hedging) account. In plain terms, it opens alternating long and short trades around a reference price, then adds newer positions as price moves away from the mean. It uses ATR-based spacing, a trend filter, recovery-lot logic, and basket-level exits to try to keep the grid controlled.
+The EA maintains a hedged pendulum grid: it opens and manages alternating BUY and SELL orders around a reference price, sized and spaced using an ATR-based distance and a configurable lot sizing scheme. It persists risk and session state using MetaTrader GlobalVariables, enforces layered risk gates (basket TP/SL, per-order SL/TP, equity latches), and includes trailing stop logic and a non-blocking close-all FSM.
 
-From the code, the system attempts to:
+### Stack
+- **Language(s):** MQL4 (single-file EA)
+- **Runtime:** MetaTrader 4 Expert Advisor
+- **Notable APIs / platform features used:** GlobalVariable* API for persistence, Order* and MarketInfo* trading APIs, iATR / iMA for indicators, EventSetTimer/EventKillTimer for timed tasks
 
-- maintain a persistent instance lease so only one chart instance controls the same account/symbol state;
-- persist risk state using MetaTrader global variables;
-- track ATR and spread conditions before opening or adding trades;
-- alternate direction in a pendulum/hedged grid depending on configuration;
-- protect against excessive drawdown through equity latches and session drawdown calculations;
-- recover lot sizing after basket closure when configured for recovery mode;
-- modify or close trades based on basket-level TP/SL logic and trailing stops.
+## How it's organized (top-level)
 
-## Operational assumptions
+```
+.gignore         repo ignore rules
+README.md        this file (expanded)
+conservative.set example .set input file with conservative defaults
+g.mq4            original EA source (single-file, unchanged)
+```
 
-This strategy assumes:
+How it fits together: g.mq4 is a single-file EA containing lifecycle hooks (OnInit, OnDeinit, OnTimer, OnTick), a persistent-state subsystem (GlobalVariables), an ATR service, order-cache and basket bookkeeping, risk gates and FSMs, and both hedge/classic entry logic.
 
-- a hedging account, because simultaneous long and short positions are central to the logic;
-- XAU/USD-style execution with relatively wide slippage tolerance and volatile price behavior;
-- a broker that supports the requested stop levels and execution quality expected by the inputs;
-- valid historical data and a stable trading environment for testing before real-money use.
+## Verified facts (code-backed)
 
-The code explicitly warns that low slippage values are risky for Gold and recommends values near 30-50 points for XAU/USD. The EA also includes input guards and hard stop settings, but those are operational controls, not guarantees of safe performance.
+I inspected `g.mq4` to verify several explicit claims from the README and code comments. References use file-line positions found in the repository.
 
-## Fact-check notes
+- The project is a single-file MQL4 Expert Advisor named `g.mq4` — see top-of-file header and properties (g.mq4 lines 1-6, 33-36).
+- ATR-driven spacing and related inputs are implemented (`InpATRPeriod`, `InpDistance`, `InpTP`, `InpBasketSL_ATR`, `InpHardSL_ATR`) — inputs defined around g.mq4 lines 73-79.
+- A persistent instance lease exists using global variables `g_ownerGV`/`g_beatGV` and GlobalVariableSetOnCondition (AcquireInstanceLease / UpdateHeartbeat) — see g.mq4 lines ~484-501 and 506-520.
+- Risk-state persistence uses global variables such as NEXTLOT, EQSTOP, SSTART, SBASE, SPEAK — see LoadPersistentState / EnsureGV (g.mq4 lines ~541-571 and 580-584).
+- The EA includes basket/session drawdown tracking, latch/cooldown logic, and non-blocking close-all FSM — observe CheckLatchRelease / LatchEquityStop / DriveCloseAllFSM (g.mq4 lines ~656-686, 370-392).
 
-The code supports the following factual claims:
+If you want line-exact references for additional functions I can list them on request.
 
-- The project is a single-file MQL4 Expert Advisor named `g.mq4`.
-- The strategy is explicitly built around a hedged grid and ATR-based spacing (`InpDistance`, `InpATRPeriod`, `InpTP`, `InpBasketSL_ATR`, etc.).
-- A lease/collision mechanism exists using `GlobalVariableSetOnCondition` and `g_ownerGV`/`g_beatGV` to prevent duplicate EA instances from operating simultaneously.
-- Risk-state persistence is implemented with MetaTrader globals such as `NEXTLOT`, `EQSTOP`, `SSTART`, `SBASE`, and `SPEAK`.
-- The code includes explicit drawdown and session-tracking logic, including latch resets and cooldowns.
+## Adversarial & failure review (concise)
 
-Important caveat: the repository contains strategy code and safeguards, but no evidence here of audited results, live trading approval, or a validated performance record. The presence of risk controls is not proof of profitability or safety.
+Key failure modes and adversarial scenarios with mitigation suggestions:
 
-## Adversarial and failure review
+1) Duplicate-instance takeover (lease race)
+   - Risk: a second chart instance or malicious script may set the lease `OWN` GV and cause the running EA to stand down.
+   - Mitigation: tighten lease semantics by adding an explicit owner identity (account+hostname+GUID), and make lease renewal conservative (shorten sensitive intervals + log and attempt safe stop). Add an audible/remote alert and preserve a read-only snapshot of state in a file before giving up.
 
-The implementation attempts to be robust, but some attack vectors and failure modes remain important:
+2) Corrupted/stale GlobalVariables
+   - Risk: manual or external code may delete/modify the GV set used for risk (NEXTLOT, EQSTOP) causing inconsistent behavior.
+   - Mitigation: validate GV values against reasonable ranges on load and periodically; if out-of-range, move to a safe fail state (no-trade) and generate an alert. Optionally keep a file-based (CSV) backup of critical GV values on change.
 
-- duplicate-chart takeover: if a second instance with the same symbol/account identity becomes active, the lease logic can disarm the primary instance;
-- stale or corrupted global state: risk variables can be reset, overwritten, or left inconsistent across chart restarts;
-- blow-up from recovery logic: multiplication-based lot escalation can become dangerous under adverse volatility or poor fills;
-- spread and slippage risk: gold is volatile, and the system is sensitive to large spikes and partial fills;
-- broker execution risk: stop-level, queue priority, and price gap behavior can undermine basket exits and trailing logic;
-- netting-account mismatch: the design relies on hedging semantics that do not apply on netting accounts;
-- overly optimistic assumptions: ATR and basket-level controls can reduce some risk, but they do not eliminate gap, liquidation, or data-availability risk.
+3) Recovery/martingale blow-up under poor execution
+   - Risk: LOT_MULTIPLIER or LOT_RECOVERY modes can escalate size quickly and hit broker limits or wipe account.
+   - Mitigation: enforce hard caps (per-order and total lots), add a killswitch that halts or reduces multiplier after X consecutive losing baskets, and prefer fixed lot or conservative multiplier defaults in published .set files.
 
-## Risk warning
+4) Netting-account mismatch
+   - Risk: design requires hedging; on netting accounts simultaneous BUY+SELL will net to zero and logic breaks silently.
+   - Mitigation: explicitly detect netting vs hedging capability if possible (or attempt a tiny synthetic hedge test in demo), and refuse to start on netting accounts. Add clear runtime warnings in journal and GUI.
 
-This EA is a speculative automated trading system. It may lose money in live market conditions and does not guarantee profit. It should be evaluated only in a demo environment with realistic spread/slippage assumptions and risk limits appropriate for the user’s account size and broker conditions.
+5) Spread / slippage / partial fill / gap behavior
+   - Risk: basket exits and per-order SL/TP rely on broker behaviour; spikes can prevent fills and break safety assumptions.
+   - Mitigation: raise default slippage for volatile symbols (already noted in comments), add confirmation of OrderClose/OrderModify result and retry loops with back-off, and add a “use market close” alternative when protective SL cannot be set.
 
-## Files
+6) Missing/invalid historical data
+   - Risk: ATR or trend filter may be invalid if history is missing causing bad spacing or no trading.
+   - Mitigation: confirm sufficient history for indicators in OnInit and refuse to run until data is present. Provide a dashboard indicator of data sufficiency.
 
-- `g.mq4` — Expert Advisor source code
-- `README.md` — project notes, operational summary, and risk interpretation
+## SWOT (concise)
+
+Strengths
+- ATR-adaptive grid spacing reduces parameter sensitivity across volatility regimes.
+- Persistent-state and lease model reduce accidental multi-instance interference.
+- Multiple layered exits (basket TP/SL, per-order SL/TP, trailing) and equity latches provide defense-in-depth.
+
+Weaknesses
+- Relies on hedging accounts; silent failure mode on netting servers.
+- Complex multi-state logic increases maintenance burden and chance of edge-case bugs.
+- Recovery/martingale functionality can produce rapid risk escalation.
+
+Opportunities
+- Add automated unit/regression tests (strategy tester hooks, mocked Order* calls)
+- Add CI linting and a formatted, modular refactor for maintainability
+- Provide additional .set presets (conservative/aggressive) and post-trade analytics
+
+Threats
+- Broker-execution quirks (stop-level enforcement, partial fills, re-quotes) can invalidate safety guarantees
+- Market gaps and correlated volatility events; an ATR-based spacing cannot protect against overnight gaps
+- Human operator errors (resetting GVs, attaching conflicting EAs)
+
+## Changes made in this commit
+
+- Expanded and verified README.md with the sections above (verification, adversarial review, SWOT, next steps). The original EA file `g.mq4` was NOT modified.
+
+## Next steps (practical & non-destructive)
+
+I can proceed with one of these actions (choose which you'd like me to run automatically):
+
+A) Create a cleaned, refactored single-file copy `g.cleaned.mq4` in the repository (a non-destructive copy) that:
+   - preserves exact runtime behavior but applies consistent formatting, groups helper functions, and annotates places for safe hardening.
+   - optionally applies low-risk hardening changes (range checks on GlobalVariables, clearer error logging), only after you confirm which hardenings are allowed.
+
+B) Create a modular refactor that splits logic into includes and a small top-level EA wrapper (this will be a new layout and requires more review).
+
+C) Produce a PR-style patch (diff) that you can review describing exactly which lines to change for each mitigation/hardening step.
+
+Recommended default: A (create `g.cleaned.mq4` identical in behavior but cleaned/styled and with safe validations added). If you choose A, tell me whether to apply any of the following low-risk hardenings automatically: validate GlobalVariable ranges on load (yes/no), refuse to run on netting accounts (yes/no), reduce default multiplier to 1.3 for safety (yes/no).
+
+## How to run / test
+
+- Load `g.mq4` into MetaTrader 4 Editor (MetaEditor) and compile.
+- Test extensively in the Strategy Tester with realistic XAUUSD ticks and spread settings before any live use.
+- Use the included `.set` file (`conservative.set`) as a conservative starting point.
+
+---
+
+If you want me to proceed and create `g.cleaned.mq4` in the repository now, tell me which low-risk hardenings (if any) you want applied; otherwise I will wait for confirmation and will not modify `g.mq4`.
