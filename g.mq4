@@ -1,259 +1,3227 @@
 //+------------------------------------------------------------------+
-//|                                        EA_HOKKY_V5_HEDGE.mq4     |
-//| HOKKY V5.01 - Hedged Grid + Trailing Stops + DD Reduction        |
-//| Single-file, hardened, MQL4 best-practice rebuild.               |
-//|                                                                  |
-//| NEW vs V4.30:                                                    |
-//|   - Hedge grid: L1,L2,... alternate direction (pendulum grid)    |
-//|   - Trailing stop service (per order, ATR-based)                 |
-//|   - Hedge offset DD reduction (harvest winning side)             |
-//|   - Absolute loss guards (equity floor, basket money stop)       |
-//|   - Both directions work independently and simultaneously        |
-//|                                                                  |
-//| FIXES:                                                           |
-//|   - MaxLevel=8, Multiplier=1.30, UseBasketSL=true, Journal=true  |
-//|   - Trend filter on H1, MA(50) defaults                          |
-//|   - Non-blocking close-all FSM (no Sleep in tick)                |
-//|   - Persistent schema guard, instance lease, protection fault    |
-//|                                                                  |
-//| V5.01 CLEANUP (XAUUSD M1 hardening):                             |
-//|   - Renamed misleading *_Pips inputs: these are ATR multipliers, |
-//|     not pips. InpBasketSL_Pips -> InpBasketSL_ATR,               |
-//|     InpHardSLPips -> InpHardSL_ATR. (.set keys updated to match.)|
-//|   - De-duplicated redundant step-check in TrailOneSell (was a    |
-//|     double-tested gate; now mirrors TrailOneBuy).                |
-//|   - Clarified InpDDResetMode/InpDDCooldownMin: COOLDOWN with     |
-//|     DDCooldownMin<=0 is a PERMANENT latch until manual reset.    |
-//|   - Clarified InpHedgeMode: requires a HEDGING (non-netting)     |
-//|     account; on a netting server both legs net out and the grid  |
-//|     malfunctions silently.                                       |
-//|   - Clarified InpSlippage: in points; raise (30-50) for volatile |
-//|     symbols such as XAUUSD so risk-exit fills succeed in spikes. |
+//|                                     EA_HOKKYDJONG_V12_CLEAN.mq4  |
+//|         HOKKY V12.0 - Dual-Engine ATR Regime EA (Clean OOP)      |
+//|         Refactored from HOKKY V11.0 with Full Adversarial Fixes  |
 //+------------------------------------------------------------------+
+#property copyright "HOKKY V12.0 Clean Architecture"
+#property link      "https://github.com/nhasibuan/HOKKY"
+#property version   "12.00"
 #property strict
-#property copyright "HOKKY V5 HEDGE"
-#property version   "5.01"
-#property description "Hedged grid EA with trailing stops, DD reduction, and layered risk controls."
 
 #include <stderror.mqh>
 
-//--- =================== ENUMS ====================
-enum ENUM_LOT_MODE      { LOT_FIXED = 0, LOT_MULTIPLIER = 1, LOT_RECOVERY = 2 };
-enum ENUM_DD_MODE       { DD_ACCOUNT = 0, DD_EA_FLOATING = 1 };
-enum ENUM_EQUITY_RESET  { EQRESET_LATCHED = 0, EQRESET_COOLDOWN = 1 };
-enum ENUM_EA_STATE      { EA_STARTING = 0, EA_WAIT_ATR = 1, EA_RUNNING = 2,
-                          EA_CLOSE_ALL_PENDING = 3, EA_DD_LATCHED = 4, EA_PROTECTION_FAULT = 5
-                        };
-enum ENUM_STATE_COMMAND { STATE_KEEP = 0, STATE_RESET_DD_LATCH = 1, STATE_RESET_RECOVERY = 2,
-                          STATE_RESET_SESSION = 3, STATE_RESET_ALL_RISK = 4
-                        };
+//====================================================================
+// 1. DOMAIN ENUMS & CONSTANTS
+//====================================================================
+enum ENUM_LOT_MODE
+  {
+   LOT_FIXED               = 0, // Fixed Base Lot
+   LOT_MULTIPLIER          = 1, // Geometric Martingale Multiplier
+   LOT_RECOVERY            = 2  // Basket-to-Basket Recovery Lot
+  };
 
-//--- =================== INPUTS: IDENTITY ====================
-input string              InpEA_Comment           = "H5";
-input int                 InpMagicNumber          = 0;       // 0 = persisted auto magic
-input int                 InpSlippage             = 3;       // points; raise to 30-50 for volatile symbols (XAUUSD) so risk-exit OrderClose fills succeed in spikes
-input string              InpObjectPrefix         = "H5_";
-input bool                InpPurgeStateOnInit     = false;
-input ENUM_STATE_COMMAND  InpStateCommand         = STATE_KEEP;
-input int                 InpStateCommandId       = 0;
-input bool                InpRequireBrokerSL      = true;
-input int                 InpLeaseStaleSeconds     = 10;
+enum ENUM_DD_MODE
+  {
+   DD_ACCOUNT              = 0, // Total Account Balance-to-Equity DD
+   DD_EA_FLOATING          = 1  // This EA Instance Floating PL DD
+  };
 
-//--- =================== INPUTS: WINDOW ====================
-input bool                InpAllowNewBaskets      = true;
-input bool                InpAllowAddons          = true;
-input int                 InpLoop                 = 10000;
-input int                 InpStartTrade           = 0;
-input int                 InpEndTrade             = 24;
-input double              InpMaxSpreadPoints       = 60.0;
+enum ENUM_EQUITY_RESET
+  {
+   EQRESET_LATCHED         = 0, // Manual Reset Required
+   EQRESET_COOLDOWN        = 1  // Auto-Release After Cooldown Minutes
+  };
 
-//--- =================== INPUTS: ATR & DISTANCES ====================
-// NOTE: every distance below is a MULTIPLE of ATR(InpATRPeriod), not pips.
-// Final price distance = multiplier * ATR. ATR-adaptive by design.
-input int                 InpATRPeriod            = 14;
-input double              InpDistance             = 1.00;    // grid spacing = X * ATR against newest order
-input double              InpTP                   = 0.75;    // basket take-profit = X * ATR from avg price
-input double              InpIndivTP              = 0.00;    // per-order TP = X * ATR (0 = off)
-input double              InpBasketSL_ATR         = 4.00;    // basket SL distance as ATR MULTIPLE (not pips)
-input double              InpSL                   = 0.00;    // per-order soft SL = X * ATR (0 = off)
-input double              InpHardSL_ATR           = 6.00;    // per-order broker hard SL as ATR MULTIPLE (not pips)
+enum ENUM_HEDGE_UNIT
+  {
+   UNIT_MONEY              = 0, // Deposit Currency ($)
+   UNIT_PCT_BAL            = 1, // % of Account Balance
+   UNIT_PCT_EQ             = 2  // % of Account Equity
+  };
 
-//--- =================== INPUTS: LOTS & GRID (tamed) ====================
-input ENUM_LOT_MODE       InpDbLots               = LOT_MULTIPLIER;
-input double              InpLots                 = 0.01;
-input double              InpMultiplier           = 1.60;    
-input int                 InpMaxLevel             = 8;       
-input double              InpMaxLotPerOrder       = 1.00;
-input double              InpMaxTotalLots         = 5.00;
-input double              InpMaxRecoveryLot        = 0.10;
-input bool                InpHaltAddonsWhenCapped = true;
+enum ENUM_BOOK
+  {
+   BOOK_CLASSIC            = 0, // Low-ADX Mean-Reversion Grid
+   BOOK_PENDULUM           = 1, // High-ADX Alternating Hedge Grid
+   BOOK_COUNT              = 2
+  };
 
-//--- =================== INPUTS: HEDGE GRID ====================
-input bool                InpHedgeMode            = true;    // alternating hedge grid (pendulum). REQUIRES a HEDGING (non-netting) account: on a netting server simultaneous BUY+SELL net to zero and the EA malfunctions silently.
-input bool                InpAllowBothDirections  = true;    // BUY and SELL baskets can coexist
-input bool                InpUseHedgeOffset       = true;    // harvest winner to reduce DD
-input double              InpHedgeOffsetMinProfit = 5.0;     // $ on winning side (fixed $; scale to account size)
-input double              InpHedgeOffsetMaxLoss   = 20.0;    // $ on losing side (abs, fixed $; scale to account size)
-input int                 InpHedgeOffsetCooldown  = 60;      // seconds between harvests
+enum ENUM_CLOSE_MODE
+  {
+   CLOSE_NONE              = 0,
+   CLOSE_SIDE              = 1,
+   CLOSE_ALL               = 2
+  };
 
-//--- =================== INPUTS: TRAILING STOP ====================
-input bool                InpUseTrailingStop      = true;
-input double              InpTrailStartATR        = 1.00;    // start trailing at X ATR profit
-input double              InpTrailDistanceATR     = 0.50;    // trail X ATR behind price
-input int                 InpTrailStepPoints      = 20;      // min SL move in points
+enum ENUM_EA_STATE
+  {
+   EA_STARTING             = 0,
+   EA_WAIT_ATR             = 1,
+   EA_RUNNING              = 2,
+   EA_CLOSE_SIDE_PENDING   = 3,
+   EA_CLOSE_ALL_PENDING    = 4,
+   EA_DD_LATCHED           = 5,
+   EA_PROTECTION_FAULT     = 6,
+   EA_VERSION_MISMATCH     = 7
+  };
 
-//--- =================== INPUTS: BASKET EXITS ====================
-input bool                InpUseBasketTP          = true;
-input bool                InpUseBasketSL          = true;    
-input int                 InpMinModifyPoints      = 10;
+enum ENUM_STATE_COMMAND
+  {
+   STATE_KEEP              = 0,
+   STATE_RESET_DD_LATCH    = 1,
+   STATE_RESET_RECOVERY    = 2,
+   STATE_RESET_SESSION     = 3,
+   STATE_RESET_ALL_RISK    = 4
+  };
 
-//--- =================== INPUTS: RISK ====================
-input ENUM_DD_MODE        InpDDMode               = DD_EA_FLOATING;  // DD_EA_FLOATING measures only THIS EA's floating P/L vs balance (not whole-account equity). On shared accounts the real account DD can exceed this cap.
-input double              InpMaxDrawdownPct       = 20.0;
-input double              InpMaxSessionDDPct      = 8.0;
-input bool                InpCloseAllOnDDStop     = true;
-input ENUM_EQUITY_RESET   InpDDResetMode          = EQRESET_COOLDOWN;  // after a DD breach, how the latch clears
-input int                 InpDDCooldownMin        = 60;                // minutes; with EQRESET_COOLDOWN, latch auto-releases after this many minutes. WARNING: value <= 0 makes the latch PERMANENT until manual STATE_RESET_DD_LATCH.
-input double              InpMinMarginLevel       = 150.0;
-input double              InpMinEquity            = 0.0;
-input double              InpMaxBasketLossMoney    = 0.0;
+enum ENUM_ALT_GATE_MODE
+  {
+   ALT_GATE_DISABLED       = 0, // Allow Repeated Trend Entries (Recommended)
+   ALT_GATE_PER_BOOK       = 1, // Alternate L0 Per Book Independently
+   ALT_GATE_SHARED         = 2  // Legacy Shared Cross-Book L0 Alternation
+  };
 
-//--- =================== INPUTS: ENTRY FILTERS ====================
-input bool                InpUseTrendFilter       = true;
-input bool                InpTrendFilterAddons    = true;
-input int                 InpTrendMA_Period       = 50;      // H1 EMA(50) = real trend gate; MA(9) on M5 is permissive noise
-input ENUM_MA_METHOD      InpTrendMA_Method       = MODE_EMA;
-input ENUM_TIMEFRAMES     InpTrendTimeframe       = PERIOD_H1;// H1 default; setting M5 re-enables a noisy permissive filter
-input bool                InpUseADXFilter         = false;
-input int                 InpADXPeriod            = 14;
-input double              InpADXThreshold         = 22.0;
-input bool                InpADXUseDI             = true;
+enum ENUM_BASKET_SL_BUFFER_DIR
+  {
+   SLBUF_EARLY_CUSHION     = 0, // Trigger Slightly Before Full SL (Safety Cushion)
+   SLBUF_EXTRA_ROOM        = 1  // Widen SL Distance by Buffer % (Breathing Room)
+  };
 
-//--- =================== INPUTS: UI ====================
-input bool                InpUseDashboard         = true;
-input bool                InpJournalEnabled      = true;
-input string              InpJournalFile          = "HOKKY_trades.csv";
+#define HOKKY_STATE_SCHEMA         12.0
+#define HOKKY_GV_ROOT              "HK12_"
+#define DIR_NONE                   -1
+#define LOT_EPSILON                0.0000001
+#define MAX_CLOSE_ATTEMPTS         3
+#define MAX_SEND_ATTEMPTS          3
+#define CACHE_REFRESH_SEC          1
+#define PROTECTION_REPAIR_OK       60
+#define PROTECTION_REPAIR_BAD      5
+#define DASHBOARD_THROTTLE_SEC     1
+#define WARN_THROTTLE_SEC          300
+#define HEARTBEAT_TOUCH_SEC        3600
+#define TRAIL_LOG_THROTTLE_SEC     30
+#define RECENT_CLOSE_RING_SIZE     128
 
-//--- =================== CONSTANTS ====================
-#define HOKKY_STATE_SCHEMA   6.0
-#define LOT_EPSILON          0.0000001
-#define PROTECTION_REPAIR_OK 60
-#define PROTECTION_REPAIR_BAD 5
-#define DASHBOARD_THROTTLE   1
-#define WARN_THROTTLE_SEC    300
-#define HEARTBEAT_TOUCH_SEC  3600
+//====================================================================
+// 2. INPUT PARAMETERS (100% .SET COMPATIBLE + HARDENED SAFEGUARDS)
+//====================================================================
+input string                    InpVersionStamp         = "HOKKY_V10.0";
+input int                       InpMagicNumber          = 0;
+input int                       InpSlippage             = 5;
+input int                       InpExitSlippage         = 50;
+input bool                      InpPurgeStateOnInit     = false;
+input ENUM_STATE_COMMAND        InpStateCommand         = STATE_KEEP;
+input int                       InpStateCommandId       = 0;
+input bool                      InpRequireBrokerSL      = true;
+input int                       InpLeaseStaleSeconds    = 15;
+input bool                      InpBlockOnNetting       = true;
 
-//--- =================== STRUCTURES ====================
-struct COrderData
+input bool                      InpUseClassicEngine     = true;
+input bool                      InpUsePendulumEngine    = true;
+input bool                      InpAllowNewBaskets      = true;
+input bool                      InpAllowAddons          = true;
+input int                       InpLoop                 = 10000;
+input int                       InpStartTrade           = 0;
+input int                       InpEndTrade             = 24;
+input double                    InpMaxSpreadPoints      = 60.0;
+input bool                      InpUseSpreadATRCap      = true;
+input double                    InpMaxSpreadATR         = 0.35;
+
+input int                       InpATRPeriod            = 14;
+input double                    InpDistance             = 3.0;
+input double                    InpTP                   = 0.0;
+input double                    InpIndivTP              = 2.0;
+input double                    InpBasketSL_ATR         = 6.0;
+input double                    InpSL                   = 0.0;
+input double                    InpHardSL_ATR           = 8.0;
+
+input ENUM_LOT_MODE             InpDbLots               = LOT_MULTIPLIER;
+input double                    InpLots                 = 0.01;
+input double                    InpMultiplier           = 1.8;
+input int                       InpMaxLevel             = 8;
+input double                    InpMaxOrderLot          = 0.50;
+input double                    InpMaxTotalLots         = 1.00;
+input double                    InpMaxRecoveryLot       = 0.10;
+input bool                      InpHaltAddonsWhenCapped = true;
+
+input int                       InpClassicMaxLevel      = 6;
+input double                    InpClassicLots          = 0.01;
+input double                    InpClassicMaxOrderLot   = 0.50;
+input int                       InpPendulumMaxLevel     = 6;
+input double                    InpPendulumLots         = 0.01;
+input double                    InpPendulumMaxOrderLot  = 0.50;
+
+input double                    InpMaxNotionalPerBook   = 150000.0;
+input double                    InpMaxNotionalTotal     = 300000.0;
+
+input bool                      InpAllowBothDirections  = true;
+input bool                      InpUseHedgeOffset       = true;
+input bool                      InpUseDrawdownReduction = true;
+input ENUM_HEDGE_UNIT           InpHedgeOffsetUnit      = UNIT_MONEY;
+input double                    InpHedgeOffsetMinProfit = 1.0;
+input double                    InpHedgeOffsetMaxLoss   = 3.0;
+input int                       InpHedgeOffsetCooldown  = 120;
+
+input bool                      InpUseTrailingStop      = true;
+input double                    InpTrailStartATR        = 1.5;
+input double                    InpTrailDistanceATR     = 0.8;
+input int                       InpTrailStepPoints      = 20;
+
+input bool                      InpUseBasketTP          = false;
+input bool                      InpUseBasketSL          = true;
+input int                       InpMinModifyPoints      = 10;
+input double                    InpBasketSLBufferPct    = 0.05;
+
+input ENUM_DD_MODE              InpDDMode               = DD_EA_FLOATING;
+input double                    InpMinEquity            = 0.0;
+input double                    InpMinMarginLevel       = 200.0;
+input double                    InpMaxDrawdownPct       = 10.0;
+input double                    InpMaxBasketLossMoney   = 35.0;
+input double                    InpMaxSessionDDPct      = 5.0;
+input bool                      InpCloseAllOnDDStop     = true;
+input ENUM_EQUITY_RESET         InpDDResetMode          = EQRESET_COOLDOWN;
+input int                       InpDDCooldownMin        = 120;
+input int                       InpMaxCloseFailures     = 20;
+
+input bool                      InpUseADXRegime         = true;
+input int                       InpADXPeriod            = 14;
+input double                    InpADXThreshold         = 25.0;
+input bool                      InpADXUseDI             = true;
+
+input bool                      InpUseTrendFilter       = true;
+input bool                      InpTrendFilterAddons    = true;
+input int                       InpTrendMA_Period       = 9;
+input ENUM_MA_METHOD            InpTrendMA_Method       = MODE_SMMA;
+input ENUM_TIMEFRAMES           InpTrendTimeframe       = PERIOD_M5;
+
+input bool                      InpUseQuietHours        = true;
+input int                       InpQuietStartHour       = 23;
+input int                       InpQuietEndHour         = 1;
+
+input bool                      InpUseDashboard         = true;
+input bool                      InpJournalEnabled       = true;
+input double                    InpDDReductionMinProfit = 5.0;
+input bool                      InpUseRealtimeSessionDD = true;
+input bool                      InpCheckNettingAtInit   = true;
+
+// --- V12 Architectural Safeguards (Safe Defaults) ---
+input bool                      InpRoundLotsNearest     = true;
+input bool                      InpUseOrderCloseBy      = true;                 // Save spread via OrderCloseBy on hedged closes
+input bool                      InpStrictMagicMatch     = true;                 // Prevent comment-prefix hijacking across charts
+input ENUM_ALT_GATE_MODE        InpAltGateMode          = ALT_GATE_DISABLED;    // Avoid trend-filter deadlock after winning L0
+input ENUM_BASKET_SL_BUFFER_DIR InpBasketSLBufferDir    = SLBUF_EXTRA_ROOM;     // Clarify Basket SL buffer sign
+input int                       InpPostHarvestHoldSec   = 180;                  // Prevent instant Pendulum re-entry whipsaw
+
+//====================================================================
+// 3. VALUE OBJECTS & PURE HELPERS
+//====================================================================
+struct SOrderRecord
   {
    int               ticket;
-   int               type;        // OP_BUY / OP_SELL
-   int               level;       // grid level (0 = initial)
+   int               type;
+   int               level;
    datetime          openTime;
    double            openPrice;
    double            lots;
    double            currentSL;
    double            currentTP;
+   double            netPL;
   };
 
-//--- =================== GLOBAL STATE ====================
-int            g_magic = 0, g_ownerToken = 0;
-string         g_prefix = "", g_magicGV = "", g_ownerGV = "", g_beatGV = "", g_objPrefix = "";
-bool           g_lockOwned = false, g_leaseLost = false;
-
-ENUM_EA_STATE  g_state = EA_STARTING;
-string         g_stateReason = "starting";
-
-datetime       g_lastBarTime = 0, g_atrChartBarTime = 0, g_atrSourceTime = 0;
-double         g_atr = 0.0;
-bool           g_atrValid = false, g_protectionDirty = true, g_latchAfterClose = false;
-datetime       g_nextRepairTime = 0;
-
-int            g_lastTradeError = 0, g_initialTrades = 0, g_previousOpenCount = 0;
-datetime       g_lastDashboard = 0, g_lastWarning = 0, g_lastHedgeOffset = 0;
-
-int            g_lastHistoryTotal = -1, g_lastHistoryProcessed = 0;
-datetime       g_lastHistoryScan = 0;
-
-COrderData     g_buyOrders[], g_sellOrders[];
-int            g_buyCount = 0, g_sellCount = 0;
-double         g_buyLots = 0.0, g_sellLots = 0.0, g_buyAvg = 0.0, g_sellAvg = 0.0;
-double         g_buyNewestPrice = 0.0, g_sellNewestPrice = 0.0;
-double         g_buyPL = 0.0, g_sellPL = 0.0, g_ownFloatingPL = 0.0;
-datetime       g_buyNewestTime = 0, g_sellNewestTime = 0;
-int            g_buyNewestTicket = 0, g_sellNewestTicket = 0;
-int            g_buyNewestLevel = -1, g_sellNewestLevel = -1;
-
-int            g_basketId = 0;
-datetime       g_basketStart = 0;
-bool           g_basketActive = false;
-double         g_basketRealized = 0.0, g_nextRecoveryLot = 0.0;
-
-datetime       g_sessionStart = 0;
-double         g_sessionBaseBalance = 0.0, g_sessionRealized = 0.0, g_sessionPeakNet = 0.0, g_sessionDDPct = 0.0;
-
 //+------------------------------------------------------------------+
-//| LIFECYCLE                                                         |
+//|                                                                  |
 //+------------------------------------------------------------------+
-int OnInit()
+class CHokkyUtil
   {
-   MathSrand((int)GetTickCount());
-   g_ownerToken = (int)(GetTickCount() % 100000000) + MathRand() + 1;
-   if(!ValidateInputs())
-      return(INIT_PARAMETERS_INCORRECT);
-   if(!ResolveMagic())
-      return(INIT_FAILED);
-   BuildPersistentNames();
-   if(!AcquireInstanceLease())
+public:
+   static int        PositiveHash(const string text)
      {
-      Print("HOKKY V5: lease blocked");
-      return(INIT_FAILED);
+      uint hash = 5381;
+      int  len  = StringLen(text);
+      for(int i = 0; i < len; i++)
+         hash = hash * 33 + (uint)StringGetCharacter(text, i);
+      int positive = (int)(hash & 0x7FFFFFFF);
+      return (positive > 0) ? positive : 1;
      }
-   LoadPersistentState();
-   RefreshCache();
-   if(InpPurgeStateOnInit)
-     {
-      if(g_buyCount + g_sellCount > 0)
-        {
-         ReleaseInstanceLease();
-         return(INIT_PARAMETERS_INCORRECT);
-        }
-      PurgeRiskState();
-      LoadPersistentState();
-     }
-   if(!ApplyStateCommand())
-     {
-      ReleaseInstanceLease();
-      return(INIT_PARAMETERS_INCORRECT);
-     }
-   RestoreOrCreateBasketState();
-   UpdateATR(true);
-   InvalidateHistoryCache();
-   UpdateHistoryState(true);
 
-   if(IsEquityStopLatched())
+   static string     BookTag(const int book)
      {
-      g_state = EA_DD_LATCHED;
-      g_stateReason = "persistent drawdown latch";
+      return (book == BOOK_PENDULUM) ? "PEND" : "CLAS";
      }
-   else
-      if(!g_atrValid)
+
+   static string     BookName(const int book)
+     {
+      return (book == BOOK_PENDULUM) ? "PENDULUM" : "CLASSIC";
+     }
+
+   static string     BookPrefix(const int book)
+     {
+      return (book == BOOK_PENDULUM) ? "P" : "C";
+     }
+
+   static string     SideText(const int side)
+     {
+      if(side == OP_BUY)
+         return "BUY";
+      if(side == OP_SELL)
+         return "SELL";
+      return "?";
+     }
+
+   static string     StateText(const ENUM_EA_STATE s)
+     {
+      switch(s)
         {
-         g_state = EA_WAIT_ATR;
-         g_stateReason = "waiting for closed-bar ATR";
+         case EA_STARTING:
+            return "STARTING";
+         case EA_WAIT_ATR:
+            return "WAIT_ATR";
+         case EA_RUNNING:
+            return "RUNNING";
+         case EA_CLOSE_SIDE_PENDING:
+            return "CLOSE_SIDE";
+         case EA_CLOSE_ALL_PENDING:
+            return "CLOSE_ALL";
+         case EA_DD_LATCHED:
+            return "DD_LATCHED";
+         case EA_PROTECTION_FAULT:
+            return "PROT_FAULT";
+         case EA_VERSION_MISMATCH:
+            return "VER_MISMATCH";
+        }
+      return "UNKNOWN";
+     }
+
+   static bool       IsNewerOrder(const datetime candTime, const int candTicket,
+                                  const datetime curTime,  const int curTicket)
+     {
+      if(candTime > curTime)
+         return true;
+      if(candTime == curTime && candTicket > curTicket)
+         return true;
+      return false;
+     }
+
+   static int        ParseLevelFromComment(const string comment)
+     {
+      int pos = StringFind(comment, "|L");
+      if(pos < 0)
+         return -1;
+      return (int)StringToInteger(StringSubstr(comment, pos + 2));
+     }
+
+   static bool       IsTransientTradeError(const int err)
+     {
+      switch(err)
+        {
+         case ERR_SERVER_BUSY:
+         case ERR_NO_CONNECTION:
+         case ERR_TRADE_TIMEOUT:
+         case ERR_PRICE_CHANGED:
+         case ERR_OFF_QUOTES:
+         case ERR_BROKER_BUSY:
+         case ERR_REQUOTE:
+         case ERR_TRADE_CONTEXT_BUSY:
+         case ERR_TOO_MANY_REQUESTS:
+            return true;
+        }
+      return false;
+     }
+  };
+
+//====================================================================
+// 4. STRUCTURED CSV JOURNAL & THROTTLED LOGGER
+//====================================================================
+class CHokkyLogger
+  {
+private:
+   int               m_handle;
+   string            m_fileName;
+   datetime          m_lastFlush;
+   datetime          m_lastTrailLog[BOOK_COUNT];
+   datetime          m_lastWarn[BOOK_COUNT];
+
+public:
+                     CHokkyLogger()
+     {
+      m_handle    = INVALID_HANDLE;
+      m_fileName  = "";
+      m_lastFlush = 0;
+      for(int b = 0; b < BOOK_COUNT; b++)
+        {
+         m_lastTrailLog[b] = 0;
+         m_lastWarn[b]     = 0;
+        }
+     }
+
+   void              Init()
+     {
+      datetime now     = TimeCurrent();
+      string   dateStr = TimeToString(now, TIME_DATE);
+      string   timeStr = TimeToString(now, TIME_MINUTES | TIME_SECONDS);
+      StringReplace(dateStr, ".", "");
+      StringReplace(timeStr, ":", "");
+      m_fileName = "HOKKY_V12_" + Symbol() + "_" + dateStr + "_" + timeStr + ".csv";
+      Open();
+     }
+
+   void              Open()
+     {
+      if(!InpJournalEnabled || IsTesting() || m_handle != INVALID_HANDLE)
+         return;
+      m_handle = FileOpen(m_fileName, FILE_READ | FILE_WRITE | FILE_CSV | FILE_ANSI | FILE_SHARE_READ, ';');
+      if(m_handle == INVALID_HANDLE)
+        {
+         Print("HOKKY V12: journal open failed err=", GetLastError(), " file=", m_fileName);
+         return;
+        }
+      FileSeek(m_handle, 0, SEEK_END);
+      if(FileSize(m_handle) == 0)
+        {
+         FileWrite(m_handle,
+                   "time", "engine", "action", "ticket", "magic", "symbol",
+                   "lots", "price", "sl", "tp", "balance", "equity", "note");
+        }
+     }
+
+   void              Flush(const bool force)
+     {
+      if(m_handle == INVALID_HANDLE)
+         return;
+      if(!force && (TimeCurrent() - m_lastFlush) < 10)
+         return;
+      m_lastFlush = TimeCurrent();
+      FileFlush(m_handle);
+     }
+
+   void              Close()
+     {
+      if(m_handle == INVALID_HANDLE)
+         return;
+      Flush(true);
+      FileClose(m_handle);
+      m_handle = INVALID_HANDLE;
+     }
+
+   void              LogTrade(const int book, const int magic, const string action,
+                              const int ticket, const double lots, const double price,
+                              const double sl, const double tp, const string note)
+     {
+      if(!InpJournalEnabled || IsTesting())
+         return;
+      Open();
+      if(m_handle == INVALID_HANDLE)
+         return;
+      FileSeek(m_handle, 0, SEEK_END);
+      FileWrite(m_handle,
+                TimeToString(TimeCurrent(), TIME_DATE | TIME_SECONDS),
+                CHokkyUtil::BookName(book),
+                action,
+                IntegerToString(ticket),
+                IntegerToString(magic),
+                Symbol(),
+                DoubleToString(lots, 2),
+                DoubleToString(price, Digits),
+                DoubleToString(sl, Digits),
+                DoubleToString(tp, Digits),
+                DoubleToString(AccountBalance(), 2),
+                DoubleToString(AccountEquity(), 2),
+                note);
+      Flush(false);
+     }
+
+   void              LogTrailThrottled(const int book, const int magic, const int ticket,
+                                       const double lots, const double price,
+                                       const double sl, const double tp, const string note)
+     {
+      if((TimeCurrent() - m_lastTrailLog[book]) < TRAIL_LOG_THROTTLE_SEC)
+         return;
+      m_lastTrailLog[book] = TimeCurrent();
+      LogTrade(book, magic, "TRAIL", ticket, lots, price, sl, tp, note);
+     }
+
+   void              WarnThrottled(const int book, const string msg)
+     {
+      if((TimeCurrent() - m_lastWarn[book]) < WARN_THROTTLE_SEC)
+         return;
+      m_lastWarn[book] = TimeCurrent();
+      Print("HOKKY V12 WARN [", CHokkyUtil::BookName(book), "]: ", msg);
+     }
+  };
+
+//====================================================================
+// 5. MARKET CONTEXT & REGIME FILTER SERVICE
+//====================================================================
+class CMarketContext
+  {
+private:
+   datetime          m_atrChartBarTime;
+   datetime          m_atrSourceTime;
+   double            m_atr;
+   bool              m_atrValid;
+
+   datetime          m_trendBarTime;
+   double            m_adx;
+   double            m_plusDI;
+   double            m_minusDI;
+   double            m_trendMA;
+   double            m_trendClose;
+   bool              m_adxValid;
+
+public:
+                     CMarketContext()
+     {
+      m_atrChartBarTime = 0;
+      m_atrSourceTime   = 0;
+      m_atr             = 0.0;
+      m_atrValid        = false;
+      m_trendBarTime    = 0;
+      m_adx             = 0.0;
+      m_plusDI          = 0.0;
+      m_minusDI         = 0.0;
+      m_trendMA         = 0.0;
+      m_trendClose      = 0.0;
+      m_adxValid        = false;
+     }
+
+   bool              IsAtrValid()  const { return m_atrValid; }
+   bool              IsAdxValid()  const { return m_adxValid; }
+   double            GetAtr()    const { return m_atr; }
+   double            GetAdx()    const { return m_adx; }
+
+   bool              Update(const bool force)
+     {
+      bool atrChanged = false;
+      datetime chartBar = iTime(Symbol(), Period(), 0);
+      if(force || chartBar != m_atrChartBarTime)
+        {
+         m_atrChartBarTime = chartBar;
+         double atrVal = iATR(Symbol(), Period(), InpATRPeriod, 1);
+         datetime atrSrc = iTime(Symbol(), Period(), 1);
+         if(atrVal > Point * 0.5 && atrSrc > 0)
+           {
+            atrChanged      = (atrSrc != m_atrSourceTime);
+            m_atr           = atrVal;
+            m_atrSourceTime = atrSrc;
+            m_atrValid      = true;
+           }
+         else
+           {
+            m_atrValid = false;
+           }
+        }
+
+      // Track MTF Trend/ADX timeframe bar independently from chart Period()
+      ENUM_TIMEFRAMES trendTF = (InpTrendTimeframe == PERIOD_CURRENT)
+                                ? (ENUM_TIMEFRAMES)Period()
+                                : InpTrendTimeframe;
+      datetime trendBar = iTime(Symbol(), trendTF, 0);
+      if(force || trendBar != m_trendBarTime)
+        {
+         m_trendBarTime = trendBar;
+         double adxVal  = iADX(Symbol(), trendTF, InpADXPeriod, PRICE_CLOSE, MODE_MAIN, 1);
+         m_plusDI       = iADX(Symbol(), trendTF, InpADXPeriod, PRICE_CLOSE, MODE_PLUSDI, 1);
+         m_minusDI      = iADX(Symbol(), trendTF, InpADXPeriod, PRICE_CLOSE, MODE_MINUSDI, 1);
+         m_trendMA      = iMA(Symbol(), trendTF, InpTrendMA_Period, 0, InpTrendMA_Method, PRICE_CLOSE, 1);
+         m_trendClose   = iClose(Symbol(), trendTF, 1);
+         if(adxVal > 0.0)
+           {
+            m_adx      = adxVal;
+            m_adxValid = true;
+           }
+         else
+           {
+            m_adxValid = false;
+           }
+        }
+      return atrChanged;
+     }
+
+   double            AtrDistance(const double mult) const
+     {
+      if(!m_atrValid || mult <= 0.0)
+         return 0.0;
+      return mult * m_atr;
+     }
+
+   bool              RegimeAllowsClassic() const
+     {
+      if(!InpUseADXRegime || !m_adxValid)
+         return true;
+      return (m_adx < InpADXThreshold);
+     }
+
+   bool              RegimeAllowsPendulum() const
+     {
+      if(!InpUseADXRegime || !m_adxValid)
+         return true;
+      return (m_adx >= InpADXThreshold);
+     }
+
+   bool              RegimeAllowsBook(const int book) const
+     {
+      return (book == BOOK_PENDULUM) ? RegimeAllowsPendulum() : RegimeAllowsClassic();
+     }
+
+   bool              IsTrendAligned(const int cmd) const
+     {
+      if(m_trendMA <= 0.0 || m_trendClose <= 0.0)
+         return false;
+      bool maOk = (cmd == OP_BUY) ? (m_trendClose > m_trendMA) : (m_trendClose < m_trendMA);
+      if(!InpADXUseDI)
+         return maOk;
+      if(m_plusDI <= 0.0 || m_minusDI <= 0.0)
+         return maOk;
+      bool diOk = (cmd == OP_BUY) ? (m_plusDI > m_minusDI) : (m_minusDI > m_plusDI);
+      return (maOk && diOk);
+     }
+
+   bool              IsWithinTradingHours() const
+     {
+      if(InpStartTrade == InpEndTrade)
+         return true;
+      int hour = TimeHour(TimeCurrent());
+      if(InpStartTrade < InpEndTrade)
+         return (hour >= InpStartTrade && hour < InpEndTrade);
+      return (hour >= InpStartTrade || hour < InpEndTrade);
+     }
+
+   bool              IsQuietHour() const
+     {
+      if(!InpUseQuietHours || InpQuietStartHour == InpQuietEndHour)
+         return false;
+      int hour = TimeHour(TimeCurrent());
+      if(InpQuietStartHour < InpQuietEndHour)
+         return (hour >= InpQuietStartHour && hour < InpQuietEndHour);
+      return (hour >= InpQuietStartHour || hour < InpQuietEndHour);
+     }
+
+   double            CurrentSpreadPoints() const
+     {
+      if(Point <= 0.0)
+         return 0.0;
+      return (Ask - Bid) / Point;
+     }
+
+   bool              SpreadAcceptable() const
+     {
+      double spread = CurrentSpreadPoints();
+      if(InpMaxSpreadPoints > 0.0 && spread > InpMaxSpreadPoints)
+         return false;
+      if(InpUseSpreadATRCap && m_atrValid && InpMaxSpreadATR > 0.0 && Point > 0.0)
+        {
+         double atrPoints = m_atr / Point;
+         if(atrPoints > 0.0 && spread > (InpMaxSpreadATR * atrPoints))
+            return false;
+        }
+      return true;
+     }
+
+   double            NormalizePrice(const double price) const
+     {
+      return (price <= 0.0) ? 0.0 : NormalizeDouble(price, Digits);
+     }
+
+   static int        LotDigits(const double lotStep)
+     {
+      if(lotStep >= 1.0)
+         return 0;
+      if(lotStep >= 0.1)
+         return 1;
+      if(lotStep >= 0.01)
+         return 2;
+      return 3;
+     }
+
+   double            NormalizeLot(const double rawLot, const bool roundNearest) const
+     {
+      if(rawLot <= 0.0)
+         return 0.0;
+      double step = MarketInfo(Symbol(), MODE_LOTSTEP);
+      if(step <= 0.0)
+         step = 0.01;
+      int    digits = LotDigits(step);
+      double steps  = roundNearest ? MathRound(rawLot / step) : MathFloor(rawLot / step + 1e-9);
+      double result = NormalizeDouble(steps * step, digits);
+
+      double minLot = MarketInfo(Symbol(), MODE_MINLOT);
+      double maxLot = MarketInfo(Symbol(), MODE_MAXLOT);
+      if(maxLot > 0.0 && result > maxLot)
+         result = NormalizeDouble(maxLot, digits);
+      if(result < minLot - LOT_EPSILON)
+         return 0.0;
+      return result;
+     }
+
+   // Deposit-currency notional using TickValue / TickSize (accurate for USDJPY, Crosses, XAUUSD, CFDs)
+   double            OrderNotionalDeposit(const double lots, const double price) const
+     {
+      if(lots <= 0.0 || price <= 0.0)
+         return 0.0;
+      double tickValue = MarketInfo(Symbol(), MODE_TICKVALUE);
+      double tickSize  = MarketInfo(Symbol(), MODE_TICKSIZE);
+      if(tickValue > 0.0 && tickSize > 0.0)
+         return lots * price * (tickValue / tickSize);
+
+      // Fallback only if broker has not populated tickValue before first quote
+      double contractSize = MarketInfo(Symbol(), MODE_LOTSIZE);
+      if(contractSize <= 0.0)
+         contractSize = 100000.0;
+      return lots * contractSize;
+     }
+
+   double            StopLevelDistance() const
+     {
+      return MarketInfo(Symbol(), MODE_STOPLEVEL) * Point;
+     }
+
+   double            FreezeLevelDistance() const
+     {
+      return MarketInfo(Symbol(), MODE_FREEZELEVEL) * Point;
+     }
+
+   bool              IsOrderFrozen(const int type, const double currentSL, const double currentTP) const
+     {
+      double freezeDist = FreezeLevelDistance();
+      if(freezeDist <= 0.0)
+         return false;
+      if(type == OP_BUY)
+        {
+         if(currentSL > 0.0 && MathAbs(Bid - currentSL) <= freezeDist)
+            return true;
+         if(currentTP > 0.0 && MathAbs(currentTP - Bid) <= freezeDist)
+            return true;
+        }
+      else
+         if(type == OP_SELL)
+           {
+            if(currentSL > 0.0 && MathAbs(currentSL - Ask) <= freezeDist)
+               return true;
+            if(currentTP > 0.0 && MathAbs(Ask - currentTP) <= freezeDist)
+               return true;
+           }
+      return false;
+     }
+  };
+
+//====================================================================
+// 6. PERSISTENCE & LEASE MANAGER
+//====================================================================
+#define GV_SCHEMA    "SCH"
+#define GV_NEXTLOT   "NXL"
+#define GV_BID       "BID"
+#define GV_BSTART    "BST"
+#define GV_BACTIVE   "BAC"
+#define GV_BLEVEL    "BLV"
+#define GV_SSTART    "SST"
+#define GV_SBASE     "SBS"
+#define GV_SPEAK     "SPK"
+#define GV_LASTCMD   "CMD"
+#define GV_LASTDIR   "LDR"
+#define GV_EQSTOP    "EQS"
+#define GV_EQTIME    "EQT"
+#define GV_EQWHY     "EQW"
+
+//+------------------------------------------------------------------+
+//|                                                                  |
+//+------------------------------------------------------------------+
+class CPersistenceManager
+  {
+private:
+   string            m_prefix[BOOK_COUNT];
+   string            m_ownerGV[BOOK_COUNT];
+   string            m_beatGV[BOOK_COUNT];
+   string            m_versionGV;
+   string            m_sharedDirGV;
+   int               m_ownerToken;
+   bool              m_lockOwned;
+   bool              m_leaseLost;
+   datetime          m_lastTouch;
+
+   // Tester-isolated in-memory store
+   string            m_memKeys[];
+   double            m_memVals[];
+
+   int               FindMemKey(const string key) const
+     {
+      int n = ArraySize(m_memKeys);
+      for(int i = 0; i < n; i++)
+         if(m_memKeys[i] == key)
+            return i;
+      return -1;
+     }
+
+public:
+                     CPersistenceManager()
+     {
+      m_versionGV   = "";
+      m_sharedDirGV = "";
+      m_ownerToken  = 0;
+      m_lockOwned   = false;
+      m_leaseLost   = false;
+      m_lastTouch   = 0;
+     }
+
+   bool              IsLeaseLost() const { return m_leaseLost; }
+
+   bool              HasKey(const string fullKey) const
+     {
+      if(IsTesting())
+         return (FindMemKey(fullKey) >= 0);
+      return GlobalVariableCheck(fullKey);
+     }
+
+   double            GetVal(const string fullKey, const double fallback = 0.0) const
+     {
+      if(IsTesting())
+        {
+         int idx = FindMemKey(fullKey);
+         return (idx >= 0) ? m_memVals[idx] : fallback;
+        }
+      if(!GlobalVariableCheck(fullKey))
+         return fallback;
+      return GlobalVariableGet(fullKey);
+     }
+
+   void              SetVal(const string fullKey, const double val)
+     {
+      if(IsTesting())
+        {
+         int idx = FindMemKey(fullKey);
+         if(idx < 0)
+           {
+            idx = ArraySize(m_memKeys);
+            ArrayResize(m_memKeys, idx + 1);
+            ArrayResize(m_memVals, idx + 1);
+            m_memKeys[idx] = fullKey;
+           }
+         m_memVals[idx] = val;
+         return;
+        }
+      GlobalVariableSet(fullKey, val);
+     }
+
+   void              DelKey(const string fullKey)
+     {
+      if(IsTesting())
+        {
+         int idx = FindMemKey(fullKey);
+         if(idx >= 0)
+           {
+            int last = ArraySize(m_memKeys) - 1;
+            if(idx < last)
+              {
+               m_memKeys[idx] = m_memKeys[last];
+               m_memVals[idx] = m_memVals[last];
+              }
+            ArrayResize(m_memKeys, last);
+            ArrayResize(m_memVals, last);
+           }
+         return;
+        }
+      if(GlobalVariableCheck(fullKey))
+         GlobalVariableDel(fullKey);
+     }
+
+   void              Flush()
+     {
+      if(!IsTesting())
+         GlobalVariablesFlush();
+     }
+
+   string            BookKey(const int book, const string shortKey) const
+     {
+      return m_prefix[book] + shortKey;
+     }
+
+   void              EnsureBookKey(const int book, const string shortKey, const double defaultVal)
+     {
+      string k = BookKey(book, shortKey);
+      if(!HasKey(k))
+         SetVal(k, defaultVal);
+     }
+
+   static void       ResolveMagics(int &classicMagic, int &pendulumMagic)
+     {
+      if(InpMagicNumber > 0)
+        {
+         int clamped = InpMagicNumber;
+         if(clamped > 2147483000)
+            clamped = (clamped % 1000000000) + 1000;
+         classicMagic  = clamped;
+         pendulumMagic = clamped + 1;
+         return;
+        }
+      string seed = IntegerToString(AccountNumber()) + "|" +
+                    AccountServer() + "|" +
+                    Symbol() + "|" +
+                    IntegerToString(Period());
+      int h = (CHokkyUtil::PositiveHash(seed) % 90000000) + 10000000;
+      classicMagic  = h * 10 + 1;
+      pendulumMagic = h * 10 + 2;
+     }
+
+   void              InitNamespaces(const int classicMagic, const int pendulumMagic, const int ownerToken)
+     {
+      m_ownerToken = ownerToken;
+      string scopeSeed = IntegerToString(AccountNumber()) + "|" + AccountServer() + "|" + Symbol();
+      string scopeHash = IntegerToString(CHokkyUtil::PositiveHash(scopeSeed) % 100000000);
+
+      int magics[BOOK_COUNT];
+      magics[BOOK_CLASSIC]  = classicMagic;
+      magics[BOOK_PENDULUM] = pendulumMagic;
+
+      for(int b = 0; b < BOOK_COUNT; b++)
+        {
+         string root   = HOKKY_GV_ROOT + scopeHash + "_" + IntegerToString(magics[b]) + "_";
+         m_prefix[b]   = root;
+         m_ownerGV[b]  = root + "OWN";
+         m_beatGV[b]   = root + "BET";
+        }
+      m_versionGV   = HOKKY_GV_ROOT + scopeHash + "_" + IntegerToString(classicMagic) + "_VER";
+      m_sharedDirGV = HOKKY_GV_ROOT + scopeHash + "_" + IntegerToString(classicMagic) + "_SHD";
+     }
+
+   bool              VerifyOrUpdateVersionStamp(const int totalOwnOrders)
+     {
+      double expected = (double)CHokkyUtil::PositiveHash(InpVersionStamp);
+      if(HasKey(m_versionGV))
+        {
+         double stored = GetVal(m_versionGV, expected);
+         if(MathAbs(stored - expected) > 0.5)
+           {
+            if(totalOwnOrders == 0 || InpPurgeStateOnInit)
+              {
+               SetVal(m_versionGV, expected);
+               Flush();
+               return true;
+              }
+            Print("HOKKY V12: Version stamp mismatch with active orders. Stored=", stored, " Expected=", expected);
+            return false;
+           }
         }
       else
         {
-         g_state = EA_RUNNING;
-         g_stateReason = "monitoring";
+         SetVal(m_versionGV, expected);
+         Flush();
+        }
+      return true;
+     }
+
+   bool              AcquireLeases()
+     {
+      if(IsTesting())
+        {
+         m_lockOwned = true;
+         return true;
+        }
+      datetime now = TimeLocal();
+      for(int b = 0; b < BOOK_COUNT; b++)
+        {
+         if(!GlobalVariableCheck(m_ownerGV[b]))
+            GlobalVariableSet(m_ownerGV[b], 0.0);
+         if(!GlobalVariableCheck(m_beatGV[b]))
+            GlobalVariableSet(m_beatGV[b], 0.0);
+
+         double   observed = GlobalVariableGet(m_ownerGV[b]);
+         datetime beat     = (datetime)GlobalVariableGet(m_beatGV[b]);
+         if(observed != 0.0 && (now - beat) < InpLeaseStaleSeconds)
+           {
+            for(int r = 0; r < b; r++)
+               ReleaseBookLease(r);
+            return false;
+           }
+         if(!GlobalVariableSetOnCondition(m_ownerGV[b], (double)m_ownerToken, observed))
+           {
+            for(int r2 = 0; r2 < b; r2++)
+               ReleaseBookLease(r2);
+            return false;
+           }
+         GlobalVariableSet(m_beatGV[b], (double)now);
+        }
+      GlobalVariablesFlush();
+      m_lockOwned = true;
+      m_leaseLost = false;
+      return true;
+     }
+
+   void              ReleaseBookLease(const int book)
+     {
+      if(IsTesting())
+         return;
+      if(GlobalVariableCheck(m_ownerGV[book]) && (int)GlobalVariableGet(m_ownerGV[book]) == m_ownerToken)
+        {
+         GlobalVariableSet(m_beatGV[book], 0.0);
+         GlobalVariableSet(m_ownerGV[book], 0.0);
+        }
+     }
+
+   void              ReleaseAllLeases()
+     {
+      if(!m_lockOwned)
+         return;
+      for(int b = 0; b < BOOK_COUNT; b++)
+         ReleaseBookLease(b);
+      Flush();
+      m_lockOwned = false;
+     }
+
+   bool              UpdateHeartbeat()
+     {
+      if(IsTesting() || !m_lockOwned)
+         return !m_leaseLost;
+      datetime now = TimeLocal();
+      for(int b = 0; b < BOOK_COUNT; b++)
+        {
+         if((int)GlobalVariableGet(m_ownerGV[b]) != m_ownerToken)
+           {
+            m_lockOwned = false;
+            m_leaseLost = true;
+            Alert("HOKKY V12: Instance lease lost on ", Symbol());
+            return false;
+           }
+         GlobalVariableSet(m_beatGV[b], (double)now);
+        }
+      return true;
+     }
+
+   void              TouchVariables()
+     {
+      if(IsTesting())
+         return;
+      if((TimeCurrent() - m_lastTouch) < HEARTBEAT_TOUCH_SEC)
+         return;
+      m_lastTouch = TimeCurrent();
+      int total = GlobalVariablesTotal();
+      for(int i = 0; i < total; i++)
+        {
+         string name = GlobalVariableName(i);
+         for(int b = 0; b < BOOK_COUNT; b++)
+           {
+            if(StringFind(name, m_prefix[b]) == 0)
+               GlobalVariableSet(name, GlobalVariableGet(name));
+           }
+        }
+     }
+
+   void              PurgeBookState(const int book)
+     {
+      string keys[14] =
+        {
+         GV_SCHEMA, GV_NEXTLOT, GV_BID, GV_BSTART, GV_BACTIVE, GV_BLEVEL,
+         GV_SSTART, GV_SBASE, GV_SPEAK, GV_LASTCMD, GV_LASTDIR,
+         GV_EQSTOP, GV_EQTIME, GV_EQWHY
+        };
+      for(int i = 0; i < 14; i++)
+         DelKey(BookKey(book, keys[i]));
+      Flush();
+     }
+
+   void              PurgeSharedDir()
+     {
+      DelKey(m_sharedDirGV);
+      Flush();
+     }
+
+   int               GetSharedLastDir() const
+     {
+      if(!HasKey(m_sharedDirGV))
+         return DIR_NONE;
+      int d = (int)GetVal(m_sharedDirGV, DIR_NONE);
+      return (d == OP_BUY || d == OP_SELL) ? d : DIR_NONE;
+     }
+
+   void              SetSharedLastDir(const int dir)
+     {
+      if(dir == OP_BUY || dir == OP_SELL)
+        {
+         SetVal(m_sharedDirGV, (double)dir);
+         Flush();
+        }
+     }
+  };
+
+//====================================================================
+// 7. SAFE BROKER TRADE EXECUTOR
+//====================================================================
+class CTradeExecutor
+  {
+private:
+   CMarketContext    *m_market;
+   CHokkyLogger      *m_logger;
+
+public:
+                     CTradeExecutor()
+     {
+      m_market = NULL;
+      m_logger = NULL;
+     }
+
+   void              Init(CMarketContext *market, CHokkyLogger *logger)
+     {
+      m_market = market;
+      m_logger = logger;
+     }
+
+   bool              IsTradeContextUsable() const
+     {
+      if(IsTesting())
+         return IsTradeAllowed();
+      return (IsTradeAllowed() && !IsTradeContextBusy());
+     }
+
+   bool              MatchesBookOrder(const int book, const int magic) const
+     {
+      if(OrderSymbol() != Symbol())
+         return false;
+      if(OrderMagicNumber() == magic)
+         return true;
+      if(!InpStrictMagicMatch)
+        {
+         string prefix = (book == BOOK_PENDULUM) ? "P|B" : "C|B";
+         if(StringFind(OrderComment(), prefix) == 0)
+            return true;
+        }
+      return false;
+     }
+
+   void              ConformNewOrderStops(const int cmd, const double entryPrice, double &sl, double &tp) const
+     {
+      double minDist = MathMax(m_market.StopLevelDistance(), m_market.FreezeLevelDistance()) + Point;
+      if(cmd == OP_BUY)
+        {
+         if(sl > 0.0 && (Bid - sl) < minDist)
+            sl = Bid - minDist;
+         if(tp > 0.0)
+           {
+            double minBuyTP = MathMax(Ask + Point, Bid + minDist);
+            if(tp < minBuyTP)
+               tp = minBuyTP;
+           }
+        }
+      else
+         if(cmd == OP_SELL)
+           {
+            if(sl > 0.0 && (sl - Ask) < minDist)
+               sl = Ask + minDist;
+            if(tp > 0.0)
+              {
+               double maxSellTP = MathMin(Bid - Point, Ask - minDist);
+               if(tp > maxSellTP)
+                  tp = maxSellTP;
+              }
+           }
+      sl = m_market.NormalizePrice(sl);
+      tp = m_market.NormalizePrice(tp);
+     }
+
+   bool              CanModifyStopsSafely(const int cmd, double &sl, double &tp) const
+     {
+      double minDist = MathMax(m_market.StopLevelDistance(), m_market.FreezeLevelDistance()) + Point;
+      if(cmd == OP_BUY)
+        {
+         if(sl > 0.0 && (Bid - sl) < minDist)
+            return false;
+         if(tp > 0.0 && (tp - Bid) < minDist)
+            return false;
+        }
+      else
+         if(cmd == OP_SELL)
+           {
+            if(sl > 0.0 && (sl - Ask) < minDist)
+               return false;
+            if(tp > 0.0 && (Ask - tp) < minDist)
+               return false;
+           }
+      sl = m_market.NormalizePrice(sl);
+      tp = m_market.NormalizePrice(tp);
+      return true;
+     }
+
+   int               SendMarketAttempt(const int magic, const int cmd, const double lot,
+                                       const double sl, const double tp, const string comment)
+     {
+      for(int attempt = 0; attempt < MAX_SEND_ATTEMPTS; attempt++)
+        {
+         if(!IsTradeContextUsable())
+            return -1;
+         RefreshRates();
+         double price = (cmd == OP_BUY) ? Ask : Bid;
+         double useSL = sl;
+         double useTP = tp;
+         ConformNewOrderStops(cmd, price, useSL, useTP);
+
+         ResetLastError();
+         int ticket = OrderSend(Symbol(), cmd, lot, price, InpSlippage,
+                                useSL, useTP, comment, magic, 0,
+                                (cmd == OP_BUY) ? clrDodgerBlue : clrTomato);
+         if(ticket > 0)
+            return ticket;
+
+         int err = GetLastError();
+         if(err == ERR_INVALID_STOPS)
+            return -2;
+         if(!CHokkyUtil::IsTransientTradeError(err))
+            return -1;
+         if(!IsTesting() && attempt < MAX_SEND_ATTEMPTS - 1)
+            Sleep(50 + attempt * 50);
+        }
+      return -1;
+     }
+
+   bool              SafeOrderModify(const int book, const int magic, const int ticket,
+                                     const double requestedSL, const double requestedTP,
+                                     const bool neverLoosenSL)
+     {
+      for(int attempt = 0; attempt < MAX_CLOSE_ATTEMPTS; attempt++)
+        {
+         if(!OrderSelect(ticket, SELECT_BY_TICKET) || OrderCloseTime() > 0 || !IsTradeContextUsable())
+            return false;
+         if(!MatchesBookOrder(book, magic))
+            return false;
+
+         RefreshRates();
+         int    cmd   = OrderType();
+         double curSL = OrderStopLoss();
+         double curTP = OrderTakeProfit();
+
+         if(m_market.IsOrderFrozen(cmd, curSL, curTP))
+            return false;
+
+         double sl = requestedSL;
+         double tp = requestedTP;
+
+         // Enforce monotonic SL protection when trailing or repairing
+         if(neverLoosenSL && curSL > 0.0 && sl > 0.0)
+           {
+            if(cmd == OP_BUY  && sl < curSL - Point * 0.5)
+               sl = curSL;
+            if(cmd == OP_SELL && sl > curSL + Point * 0.5)
+               sl = curSL;
+           }
+
+         if(!CanModifyStopsSafely(cmd, sl, tp))
+            return false;
+
+         double minStep = (curSL > 0.0 && curTP > 0.0)
+                          ? MathMax(InpMinModifyPoints * Point, Point * 0.5)
+                          : (Point * 0.5);
+         if(MathAbs(sl - curSL) < minStep && MathAbs(tp - curTP) < minStep)
+            return true;
+
+         ResetLastError();
+         if(OrderModify(ticket, OrderOpenPrice(), sl, tp, 0, clrNONE))
+            return true;
+
+         int err = GetLastError();
+         if(err == ERR_NO_RESULT)
+            return true;
+         if(!CHokkyUtil::IsTransientTradeError(err))
+            return false;
+         if(!IsTesting() && attempt < MAX_CLOSE_ATTEMPTS - 1)
+            Sleep(50 + attempt * 50);
+        }
+      return false;
+     }
+
+   bool              SafeOrderClose(const int book, const int magic, const int ticket,
+                                    const double requestedLots, const string reasonTag)
+     {
+      for(int attempt = 0; attempt < MAX_CLOSE_ATTEMPTS; attempt++)
+        {
+         if(!OrderSelect(ticket, SELECT_BY_TICKET) || OrderCloseTime() > 0 || !IsTradeContextUsable())
+            return false;
+         if(!MatchesBookOrder(book, magic))
+            return false;
+
+         RefreshRates();
+         int    cmd = OrderType();
+         if(m_market.IsOrderFrozen(cmd, OrderStopLoss(), OrderTakeProfit()))
+            return false;
+
+         double vol = requestedLots;
+         if(vol <= 0.0 || vol > OrderLots() + LOT_EPSILON)
+            vol = OrderLots();
+         if(vol <= 0.0)
+            return false;
+
+         double price = (cmd == OP_BUY) ? Bid : Ask;
+         ResetLastError();
+         if(OrderClose(ticket, vol, price, InpExitSlippage, clrYellow))
+           {
+            m_logger.LogTrade(book, magic, "CLOSE", ticket, vol, price, 0.0, 0.0, reasonTag);
+            return true;
+           }
+         int err = GetLastError();
+         if(!CHokkyUtil::IsTransientTradeError(err))
+            return false;
+         if(!IsTesting() && attempt < MAX_CLOSE_ATTEMPTS - 1)
+            Sleep(50 + attempt * 50);
+        }
+      return false;
+     }
+
+   // Institutional spread-saving opposite position netting for full basket unwinds
+   bool              TryCloseHedgedPair(const int book, const int magic, const int buyTicket, const int sellTicket)
+     {
+      if(!InpUseOrderCloseBy || buyTicket <= 0 || sellTicket <= 0 || !IsTradeContextUsable())
+         return false;
+      if(!OrderSelect(buyTicket, SELECT_BY_TICKET) || OrderCloseTime() > 0 || !MatchesBookOrder(book, magic))
+         return false;
+      double buyLots = OrderLots();
+      if(!OrderSelect(sellTicket, SELECT_BY_TICKET) || OrderCloseTime() > 0 || !MatchesBookOrder(book, magic))
+         return false;
+      double matchedLots = MathMin(buyLots, OrderLots());
+
+      ResetLastError();
+      if(OrderCloseBy(buyTicket, sellTicket, clrAqua))
+        {
+         m_logger.LogTrade(book, magic, "CLOSE-BY", buyTicket, matchedLots, Bid, 0.0, 0.0,
+                           "paired with #" + IntegerToString(sellTicket));
+         return true;
+        }
+      return false;
+     }
+  };
+
+//====================================================================
+// 8. SINGLE-BOOK ENGINE (ENCAPSULATED STATE MACHINE + CACHE + STRATEGY)
+//====================================================================
+class CBookEngine
+  {
+private:
+   int                  m_bookId;
+   bool                 m_enabled;
+   int                  m_magic;
+   ENUM_EA_STATE        m_state;
+   string               m_stateReason;
+
+   CMarketContext      *m_market;
+   CPersistenceManager *m_persist;
+   CTradeExecutor      *m_exec;
+   CHokkyLogger        *m_logger;
+
+   // Cached open orders for this book
+   SOrderRecord         m_buys[];
+   SOrderRecord         m_sells[];
+   int                  m_buyCount;
+   int                  m_sellCount;
+   double               m_buyLots;
+   double               m_sellLots;
+   double               m_buyAvg;
+   double               m_sellAvg;
+   double               m_buyPL;
+   double               m_sellPL;
+   double               m_floatingPL;
+   double               m_notional;
+
+   datetime             m_buyNewestTime;
+   datetime             m_sellNewestTime;
+   double               m_buyNewestPrice;
+   double               m_sellNewestPrice;
+   int                  m_buyNewestTicket;
+   int                  m_sellNewestTicket;
+   int                  m_maxOpenLevel;
+
+   bool                 m_cacheDirty;
+   datetime             m_lastCacheRefresh;
+
+   // Basket & Session Lifecycle
+   int                  m_basketId;
+   datetime             m_basketStart;
+   bool                 m_basketActive;
+   double               m_basketRealized;
+   double               m_nextRecoveryLot;
+   int                  m_activeBasketLevel;
+   int                  m_previousOpenCount;
+   int                  m_initialTradesCount;
+   int                  m_lastInitDirection;
+
+   datetime             m_sessionStart;
+   double               m_sessionBaseBalance;
+   double               m_sessionRealized;
+   double               m_sessionPeakNet;
+   double               m_sessionDDPct;
+
+   // Deterministic History Tracking
+   int                  m_lastHistoryTotal;
+   datetime             m_lastHistoryScan;
+   datetime             m_lastCloseLogWatermark;
+   int                  m_recentLoggedTickets[RECENT_CLOSE_RING_SIZE];
+   int                  m_recentLoggedIdx;
+
+   // Execution & Protection State
+   datetime             m_lastBarTime;
+   bool                 m_protectionDirty;
+   datetime             m_nextRepairTime;
+   int                  m_closeFailStreak;
+   datetime             m_lastHedgeOffset;
+   double               m_postHarvestPrice;
+   int                  m_postHarvestClosedSide;
+   bool                 m_nettingDetected;
+
+   // Async Close FSM State
+   ENUM_CLOSE_MODE      m_pendingMode;
+   int                  m_pendingSide;
+   string               m_pendingReason;
+   bool                 m_pendingLatchAfter;
+   datetime             m_pendingStartTime;
+
+   bool              WasCloseLoggedRecently(const int ticket) const
+     {
+      for(int i = 0; i < RECENT_CLOSE_RING_SIZE; i++)
+         if(m_recentLoggedTickets[i] == ticket)
+            return true;
+      return false;
+     }
+
+   void              RecordCloseLogged(const int ticket)
+     {
+      m_recentLoggedTickets[m_recentLoggedIdx] = ticket;
+      m_recentLoggedIdx = (m_recentLoggedIdx + 1) % RECENT_CLOSE_RING_SIZE;
+     }
+
+   string            InferBrokerCloseReason() const
+     {
+      double cp   = OrderClosePrice();
+      double sl   = OrderStopLoss();
+      double tp   = OrderTakeProfit();
+      int    type = OrderType();
+      if(sl > 0.0)
+        {
+         if((type == OP_BUY  && cp <= sl + Point * 3.0) ||
+            (type == OP_SELL && cp >= sl - Point * 3.0))
+            return "SL";
+        }
+      if(tp > 0.0)
+        {
+         if((type == OP_BUY  && cp >= tp - Point * 3.0) ||
+            (type == OP_SELL && cp <= tp + Point * 3.0))
+            return "TP";
+        }
+      return "external/manual";
+     }
+
+public:
+                     CBookEngine()
+     {
+      m_bookId                = BOOK_CLASSIC;
+      m_enabled               = false;
+      m_magic                 = 0;
+      m_state                 = EA_STARTING;
+      m_stateReason           = "starting";
+      m_market                = NULL;
+      m_persist               = NULL;
+      m_exec                  = NULL;
+      m_logger                = NULL;
+      m_buyCount              = 0;
+      m_sellCount             = 0;
+      m_buyLots               = 0.0;
+      m_sellLots              = 0.0;
+      m_buyAvg                = 0.0;
+      m_sellAvg               = 0.0;
+      m_buyPL                 = 0.0;
+      m_sellPL                = 0.0;
+      m_floatingPL            = 0.0;
+      m_notional              = 0.0;
+      m_buyNewestTime         = 0;
+      m_sellNewestTime        = 0;
+      m_buyNewestPrice        = 0.0;
+      m_sellNewestPrice       = 0.0;
+      m_buyNewestTicket       = 0;
+      m_sellNewestTicket      = 0;
+      m_maxOpenLevel          = -1;
+      m_cacheDirty            = true;
+      m_lastCacheRefresh      = 0;
+      m_basketId              = 0;
+      m_basketStart           = 0;
+      m_basketActive          = false;
+      m_basketRealized        = 0.0;
+      m_nextRecoveryLot       = 0.01;
+      m_activeBasketLevel     = 0;
+      m_previousOpenCount     = 0;
+      m_initialTradesCount    = 0;
+      m_lastInitDirection     = DIR_NONE;
+      m_sessionStart          = 0;
+      m_sessionBaseBalance    = 0.0;
+      m_sessionRealized       = 0.0;
+      m_sessionPeakNet        = 0.0;
+      m_sessionDDPct          = 0.0;
+      m_lastHistoryTotal      = -1;
+      m_lastHistoryScan       = 0;
+      m_lastCloseLogWatermark = 0;
+      m_recentLoggedIdx       = 0;
+      m_lastBarTime           = 0;
+      m_protectionDirty       = true;
+      m_nextRepairTime        = 0;
+      m_closeFailStreak       = 0;
+      m_lastHedgeOffset       = 0;
+      m_postHarvestPrice      = 0.0;
+      m_postHarvestClosedSide = -1;
+      m_nettingDetected       = false;
+      m_pendingMode           = CLOSE_NONE;
+      m_pendingSide           = -1;
+      m_pendingReason         = "";
+      m_pendingLatchAfter     = false;
+      m_pendingStartTime      = 0;
+      for(int i = 0; i < RECENT_CLOSE_RING_SIZE; i++)
+         m_recentLoggedTickets[i] = 0;
+     }
+
+   // --- Read Accessors ---
+   int               GetBookId()            const { return m_bookId; }
+   bool              IsEnabled()            const { return m_enabled; }
+   void              SetEnabled(const bool flag)  { m_enabled = flag; }
+   int               GetMagic()             const { return m_magic; }
+   ENUM_EA_STATE     GetState()             const { return m_state; }
+   string            GetStateReason()       const { return m_stateReason; }
+   void              SetState(const ENUM_EA_STATE s, const string r) { m_state = s; m_stateReason = r; }
+
+   int               GetBuyCount()          const { return m_buyCount; }
+   int               GetSellCount()         const { return m_sellCount; }
+   int               CountOwnOrders()       const { return m_buyCount + m_sellCount; }
+   double            GetBuyLots()           const { return m_buyLots; }
+   double            GetSellLots()          const { return m_sellLots; }
+   double            GetTotalLots()         const { return m_buyLots + m_sellLots; }
+   double            GetFloatingPL()        const { return m_floatingPL; }
+   double            GetNotional()          const { return m_notional; }
+   int               GetActiveLevel()       const { return m_activeBasketLevel; }
+   int               GetBasketId()          const { return m_basketId; }
+   bool              IsBasketActive()       const { return m_basketActive; }
+   double            GetSessionDDPct()      const { return m_sessionDDPct; }
+   int               GetCloseFailStreak()   const { return m_closeFailStreak; }
+   bool              IsNettingDetected()    const { return m_nettingDetected; }
+   ENUM_CLOSE_MODE   GetPendingMode()     const { return m_pendingMode; }
+   void              MarkProtectionDirty()        { m_protectionDirty = true; }
+   void              MarkCacheDirty()             { m_cacheDirty = true; }
+
+   // --- Book Parameter Resolution ---
+   double            BaseLots() const
+     {
+      double v = (m_bookId == BOOK_PENDULUM) ? InpPendulumLots : InpClassicLots;
+      return (v > 0.0) ? v : InpLots;
+     }
+
+   int               MaxLevel() const
+     {
+      int v = (m_bookId == BOOK_PENDULUM) ? InpPendulumMaxLevel : InpClassicMaxLevel;
+      return (v > 0) ? v : InpMaxLevel;
+     }
+
+   double            MaxOrderLot() const
+     {
+      double v = (m_bookId == BOOK_PENDULUM) ? InpPendulumMaxOrderLot : InpClassicMaxOrderLot;
+      return (v > 0.0) ? v : InpMaxOrderLot;
+     }
+
+   double            PerOrderCap() const
+     {
+      return (InpDbLots == LOT_RECOVERY) ? InpMaxRecoveryLot : MaxOrderLot();
+     }
+
+   string            BuildOrderComment(const int level) const
+     {
+      return CHokkyUtil::BookPrefix(m_bookId) +
+             "|B" + IntegerToString(m_basketId) +
+             "|L" + IntegerToString(level);
+     }
+
+   void              Setup(const int bookId, const bool enabled, const int magic,
+                           CMarketContext *market, CPersistenceManager *persist,
+                           CTradeExecutor *exec, CHokkyLogger *logger)
+     {
+      m_bookId              = bookId;
+      m_enabled             = enabled;
+      m_magic               = magic;
+      m_market              = market;
+      m_persist             = persist;
+      m_exec                = exec;
+      m_logger              = logger;
+      m_lastCloseLogWatermark = TimeCurrent();
+     }
+
+   // --- Persistent State Lifecycle ---
+   void              LoadState()
+     {
+      string schemaKey = m_persist.BookKey(m_bookId, GV_SCHEMA);
+      if(m_persist.HasKey(schemaKey))
+        {
+         double oldSchema = m_persist.GetVal(schemaKey, 0.0);
+         if(oldSchema > 0.0 && oldSchema < HOKKY_STATE_SCHEMA && CountOwnOrders() == 0)
+            m_persist.PurgeBookState(m_bookId);
         }
 
-   EventSetTimer(1);
-   UpdateHeartbeat();
-   if(InpUseDashboard)
-      UpdateDashboard();
-   Print("HOKKY V5.01 HEDGE init. Magic=", g_magic, " HedgeMode=", InpHedgeMode, " Trail=", InpUseTrailingStop);
-   return(INIT_SUCCEEDED);
+      m_persist.EnsureBookKey(m_bookId, GV_SCHEMA,  HOKKY_STATE_SCHEMA);
+      m_persist.EnsureBookKey(m_bookId, GV_NEXTLOT, BaseLots());
+      m_persist.EnsureBookKey(m_bookId, GV_BID,     0.0);
+      m_persist.EnsureBookKey(m_bookId, GV_BSTART,  0.0);
+      m_persist.EnsureBookKey(m_bookId, GV_BACTIVE, 0.0);
+      m_persist.EnsureBookKey(m_bookId, GV_BLEVEL,  0.0);
+      m_persist.EnsureBookKey(m_bookId, GV_SSTART, (double)TimeCurrent());
+      m_persist.EnsureBookKey(m_bookId, GV_SBASE,   AccountBalance());
+      m_persist.EnsureBookKey(m_bookId, GV_SPEAK,   0.0);
+      m_persist.EnsureBookKey(m_bookId, GV_LASTCMD, 0.0);
+      m_persist.EnsureBookKey(m_bookId, GV_LASTDIR, (double)DIR_NONE);
+
+      m_lastInitDirection  = (int)m_persist.GetVal(m_persist.BookKey(m_bookId, GV_LASTDIR), DIR_NONE);
+      m_nextRecoveryLot    = m_persist.GetVal(m_persist.BookKey(m_bookId, GV_NEXTLOT), BaseLots());
+      if(m_nextRecoveryLot <= 0.0)
+         m_nextRecoveryLot = BaseLots();
+
+      m_basketId           = (int)m_persist.GetVal(m_persist.BookKey(m_bookId, GV_BID), 0.0);
+      m_basketStart        = (datetime)m_persist.GetVal(m_persist.BookKey(m_bookId, GV_BSTART), 0.0);
+      m_basketActive       = (m_persist.GetVal(m_persist.BookKey(m_bookId, GV_BACTIVE), 0.0) > 0.5);
+      m_activeBasketLevel  = (int)m_persist.GetVal(m_persist.BookKey(m_bookId, GV_BLEVEL), 0.0);
+      m_sessionStart       = (datetime)m_persist.GetVal(m_persist.BookKey(m_bookId, GV_SSTART), (double)TimeCurrent());
+      m_sessionBaseBalance = m_persist.GetVal(m_persist.BookKey(m_bookId, GV_SBASE), AccountBalance());
+      m_sessionPeakNet     = m_persist.GetVal(m_persist.BookKey(m_bookId, GV_SPEAK), 0.0);
+
+      if(m_sessionStart <= 0)
+         m_sessionStart = TimeCurrent();
+      if(m_sessionBaseBalance <= 0.0)
+         m_sessionBaseBalance = MathMax(AccountBalance(), 1.0);
+     }
+
+   void              SaveBasketState()
+     {
+      m_persist.SetVal(m_persist.BookKey(m_bookId, GV_BID), (double)m_basketId);
+      m_persist.SetVal(m_persist.BookKey(m_bookId, GV_BSTART), (double)m_basketStart);
+      m_persist.SetVal(m_persist.BookKey(m_bookId, GV_BACTIVE), m_basketActive ? 1.0 : 0.0);
+      m_persist.SetVal(m_persist.BookKey(m_bookId, GV_BLEVEL), (double)m_activeBasketLevel);
+      m_persist.Flush();
+     }
+
+   void              ResetSessionState()
+     {
+      m_sessionStart       = TimeCurrent();
+      m_sessionBaseBalance = MathMax(AccountBalance(), 1.0);
+      m_sessionRealized    = 0.0;
+      m_sessionPeakNet     = 0.0;
+      m_sessionDDPct       = 0.0;
+      m_initialTradesCount = 0;
+
+      m_persist.SetVal(m_persist.BookKey(m_bookId, GV_SSTART), (double)m_sessionStart);
+      m_persist.SetVal(m_persist.BookKey(m_bookId, GV_SBASE),  m_sessionBaseBalance);
+      m_persist.SetVal(m_persist.BookKey(m_bookId, GV_SPEAK),  0.0);
+      m_lastHistoryTotal = -1;
+     }
+
+   bool              ApplyStateCommand()
+     {
+      if(InpStateCommand == STATE_KEEP || InpStateCommandId <= 0)
+         return true;
+      int lastCmd = (int)m_persist.GetVal(m_persist.BookKey(m_bookId, GV_LASTCMD), 0.0);
+      if(lastCmd == InpStateCommandId)
+         return true;
+      if(CountOwnOrders() > 0)
+        {
+         Print("HOKKY V12: State command refused - ", CHokkyUtil::BookName(m_bookId), " has open orders.");
+         return false;
+        }
+      if(InpStateCommand == STATE_RESET_DD_LATCH || InpStateCommand == STATE_RESET_ALL_RISK)
+        {
+         m_persist.DelKey(m_persist.BookKey(m_bookId, GV_EQSTOP));
+         m_persist.DelKey(m_persist.BookKey(m_bookId, GV_EQTIME));
+         m_persist.DelKey(m_persist.BookKey(m_bookId, GV_EQWHY));
+        }
+      if(InpStateCommand == STATE_RESET_RECOVERY || InpStateCommand == STATE_RESET_ALL_RISK)
+         m_persist.SetVal(m_persist.BookKey(m_bookId, GV_NEXTLOT), BaseLots());
+      if(InpStateCommand == STATE_RESET_SESSION || InpStateCommand == STATE_RESET_ALL_RISK)
+         ResetSessionState();
+      if(InpStateCommand == STATE_RESET_ALL_RISK)
+        {
+         m_persist.SetVal(m_persist.BookKey(m_bookId, GV_LASTDIR), (double)DIR_NONE);
+         m_lastInitDirection = DIR_NONE;
+         m_persist.PurgeSharedDir();
+        }
+      m_persist.SetVal(m_persist.BookKey(m_bookId, GV_LASTCMD), (double)InpStateCommandId);
+      m_persist.Flush();
+      LoadState();
+      return true;
+     }
+
+   bool              IsEquityStopLatched() const
+     {
+      return (m_persist.GetVal(m_persist.BookKey(m_bookId, GV_EQSTOP), 0.0) > 0.5);
+     }
+
+   void              LatchEquityStop(const string reason)
+     {
+      m_persist.SetVal(m_persist.BookKey(m_bookId, GV_EQSTOP), 1.0);
+      m_persist.SetVal(m_persist.BookKey(m_bookId, GV_EQTIME), (double)TimeCurrent());
+      m_persist.SetVal(m_persist.BookKey(m_bookId, GV_EQWHY), (double)CHokkyUtil::PositiveHash(reason));
+      m_persist.Flush();
+      m_state       = EA_DD_LATCHED;
+      m_stateReason = reason;
+      m_logger.LogTrade(m_bookId, m_magic, "RISK-LATCH", 0, 0.0, 0.0, 0.0, 0.0, reason);
+      Alert("HOKKY V12 RISK STOP LATCHED [", CHokkyUtil::BookName(m_bookId), "]: ", reason);
+     }
+
+   void              CheckLatchRelease()
+     {
+      if(!IsEquityStopLatched())
+         return;
+      if(InpDDResetMode != EQRESET_COOLDOWN || InpDDCooldownMin <= 0)
+         return;
+      datetime latchedAt = (datetime)m_persist.GetVal(m_persist.BookKey(m_bookId, GV_EQTIME), 0.0);
+      if((TimeCurrent() - latchedAt) < (InpDDCooldownMin * 60))
+         return;
+
+      m_persist.DelKey(m_persist.BookKey(m_bookId, GV_EQSTOP));
+      m_persist.DelKey(m_persist.BookKey(m_bookId, GV_EQTIME));
+      m_persist.DelKey(m_persist.BookKey(m_bookId, GV_EQWHY));
+      ResetSessionState();
+      m_persist.Flush();
+
+      m_state       = m_market.IsAtrValid() ? EA_RUNNING : EA_WAIT_ATR;
+      m_stateReason = "risk cooldown released";
+      m_logger.LogTrade(m_bookId, m_magic, "LATCH-RELEASE", 0, 0.0, 0.0, 0.0, 0.0, "cooldown expired");
+     }
+
+   // --- Single-Pass Order Cache & Level Reconstruction ---
+   void              RefreshCache()
+     {
+      m_buyCount         = 0;
+      m_sellCount        = 0;
+      m_buyLots          = 0.0;
+      m_sellLots         = 0.0;
+      m_buyAvg           = 0.0;
+      m_sellAvg          = 0.0;
+      m_buyPL            = 0.0;
+      m_sellPL           = 0.0;
+      m_floatingPL       = 0.0;
+      m_notional         = 0.0;
+      m_buyNewestTime    = 0;
+      m_sellNewestTime   = 0;
+      m_buyNewestPrice   = 0.0;
+      m_sellNewestPrice  = 0.0;
+      m_buyNewestTicket  = 0;
+      m_sellNewestTicket = 0;
+      m_maxOpenLevel     = -1;
+
+      ArrayResize(m_buys,  0);
+      ArrayResize(m_sells, 0);
+
+      double buyPV  = 0.0;
+      double sellPV = 0.0;
+      int    total  = OrdersTotal();
+
+      for(int i = 0; i < total; i++)
+        {
+         if(!OrderSelect(i, SELECT_BY_POS, MODE_TRADES))
+            continue;
+         if(!m_exec.MatchesBookOrder(m_bookId, m_magic))
+            continue;
+         int type = OrderType();
+         if(type != OP_BUY && type != OP_SELL)
+            continue;
+
+         SOrderRecord rec;
+         rec.ticket    = OrderTicket();
+         rec.type      = type;
+         rec.openTime  = OrderOpenTime();
+         rec.openPrice = OrderOpenPrice();
+         rec.lots      = OrderLots();
+         rec.currentSL = OrderStopLoss();
+         rec.currentTP = OrderTakeProfit();
+         rec.level     = CHokkyUtil::ParseLevelFromComment(OrderComment());
+         rec.netPL     = OrderProfit() + OrderSwap() + OrderCommission();
+
+         if(rec.level > m_maxOpenLevel)
+            m_maxOpenLevel = rec.level;
+
+         m_floatingPL += rec.netPL;
+         m_notional   += m_market.OrderNotionalDeposit(rec.lots, rec.openPrice);
+
+         if(type == OP_BUY)
+           {
+            int idx = m_buyCount++;
+            ArrayResize(m_buys, m_buyCount);
+            m_buys[idx] = rec;
+            m_buyLots  += rec.lots;
+            m_buyPL    += rec.netPL;
+            buyPV      += rec.openPrice * rec.lots;
+            if(CHokkyUtil::IsNewerOrder(rec.openTime, rec.ticket, m_buyNewestTime, m_buyNewestTicket))
+              {
+               m_buyNewestTime   = rec.openTime;
+               m_buyNewestTicket = rec.ticket;
+               m_buyNewestPrice  = rec.openPrice;
+              }
+           }
+         else
+           {
+            int idx = m_sellCount++;
+            ArrayResize(m_sells, m_sellCount);
+            m_sells[idx] = rec;
+            m_sellLots  += rec.lots;
+            m_sellPL    += rec.netPL;
+            sellPV      += rec.openPrice * rec.lots;
+            if(CHokkyUtil::IsNewerOrder(rec.openTime, rec.ticket, m_sellNewestTime, m_sellNewestTicket))
+              {
+               m_sellNewestTime   = rec.openTime;
+               m_sellNewestTicket = rec.ticket;
+               m_sellNewestPrice  = rec.openPrice;
+              }
+           }
+        }
+
+      if(m_buyLots > 0.0)
+         m_buyAvg = NormalizeDouble(buyPV / m_buyLots, Digits);
+      if(m_sellLots > 0.0)
+         m_sellAvg = NormalizeDouble(sellPV / m_sellLots, Digits);
+
+      // Reconstruct activeBasketLevel safely after restarts
+      if(CountOwnOrders() > 0)
+        {
+         int inferredMinLevel = CountOwnOrders() - 1;
+         int bestLevel        = MathMax(m_activeBasketLevel, MathMax(m_maxOpenLevel, inferredMinLevel));
+         if(bestLevel != m_activeBasketLevel)
+           {
+            m_activeBasketLevel = bestLevel;
+            m_persist.SetVal(m_persist.BookKey(m_bookId, GV_BLEVEL), (double)m_activeBasketLevel);
+           }
+        }
+
+      m_cacheDirty       = false;
+      m_lastCacheRefresh = TimeCurrent();
+     }
+
+   void              RestoreOrCreateBasket()
+     {
+      int own = CountOwnOrders();
+      m_previousOpenCount = own;
+      if(own <= 0 || m_basketActive)
+         return;
+
+      datetime earliest = 0;
+      for(int i = 0; i < m_buyCount; i++)
+         if(earliest == 0 || m_buys[i].openTime < earliest)
+            earliest = m_buys[i].openTime;
+      for(int j = 0; j < m_sellCount; j++)
+         if(earliest == 0 || m_sells[j].openTime < earliest)
+            earliest = m_sells[j].openTime;
+
+      m_basketId++;
+      m_basketStart       = earliest;
+      m_basketActive      = true;
+      m_activeBasketLevel = MathMax(m_maxOpenLevel, own - 1);
+      SaveBasketState();
+     }
+
+   // --- Deterministic History Scan ---
+   void              UpdateHistoryState(const bool force)
+     {
+      int total = OrdersHistoryTotal();
+      if(!force && total == m_lastHistoryTotal && (TimeCurrent() - m_lastHistoryScan) < 30)
+         return;
+
+      double   sessRealized   = 0.0;
+      double   baskRealized   = 0.0;
+      datetime newestObserved = m_lastCloseLogWatermark;
+
+      for(int i = total - 1; i >= 0; i--)
+        {
+         if(!OrderSelect(i, SELECT_BY_POS, MODE_HISTORY))
+            continue;
+         int type = OrderType();
+         if(type != OP_BUY && type != OP_SELL)
+            continue;
+         datetime closeTime = OrderCloseTime();
+         if(closeTime <= 0)
+            continue;
+         if(!m_exec.MatchesBookOrder(m_bookId, m_magic))
+            continue;
+
+         double net = OrderProfit() + OrderSwap() + OrderCommission();
+         if(closeTime >= m_sessionStart)
+            sessRealized += net;
+         if(m_basketActive && OrderOpenTime() >= m_basketStart)
+            baskRealized += net;
+
+         int ticket = OrderTicket();
+         if(closeTime >= m_lastCloseLogWatermark && !WasCloseLoggedRecently(ticket))
+           {
+            RecordCloseLogged(ticket);
+            if(closeTime > newestObserved)
+               newestObserved = closeTime;
+            m_logger.LogTrade(m_bookId, m_magic, "HISTORY-CLOSE", ticket, OrderLots(),
+                              OrderClosePrice(), OrderStopLoss(), OrderTakeProfit(),
+                              InferBrokerCloseReason() + " net=" + DoubleToString(net, 2));
+           }
+        }
+
+      m_sessionRealized       = sessRealized;
+      m_basketRealized        = baskRealized;
+      m_lastCloseLogWatermark = newestObserved;
+      m_lastHistoryTotal      = total;
+      m_lastHistoryScan       = TimeCurrent();
+      RecomputeSessionDD();
+     }
+
+   void              RecomputeSessionDD()
+     {
+      double net = m_sessionRealized + m_floatingPL;
+      if(net > m_sessionPeakNet)
+        {
+         m_sessionPeakNet = net;
+         m_persist.SetVal(m_persist.BookKey(m_bookId, GV_SPEAK), net);
+        }
+      double denom   = MathMax(MathMax(m_sessionBaseBalance, AccountBalance()), 1.0);
+      m_sessionDDPct = MathMax(0.0, (m_sessionPeakNet - net) / denom * 100.0);
+     }
+
+   void              FinalizeBasket()
+     {
+      if(!m_basketActive)
+         return;
+      UpdateHistoryState(true);
+      double realized = m_basketRealized;
+
+      if(InpDbLots == LOT_RECOVERY)
+        {
+         if(realized < 0.0)
+            m_nextRecoveryLot = m_market.NormalizeLot(MathMax(BaseLots(), m_nextRecoveryLot) * InpMultiplier, InpRoundLotsNearest);
+         else
+            m_nextRecoveryLot = m_market.NormalizeLot(BaseLots(), InpRoundLotsNearest);
+
+         if(InpMaxRecoveryLot > 0.0 && m_nextRecoveryLot > InpMaxRecoveryLot)
+            m_nextRecoveryLot = m_market.NormalizeLot(InpMaxRecoveryLot, false);
+
+         m_persist.SetVal(m_persist.BookKey(m_bookId, GV_NEXTLOT), m_nextRecoveryLot);
+        }
+
+      m_basketActive          = false;
+      m_basketStart           = 0;
+      m_basketRealized        = 0.0;
+      m_activeBasketLevel     = 0;
+      m_postHarvestPrice      = 0.0;
+      m_postHarvestClosedSide = -1;
+      SaveBasketState();
+
+      m_closeFailStreak = 0;
+      ClearPendingClose();
+      m_logger.LogTrade(m_bookId, m_magic, "BASKET-END", 0, 0.0, 0.0, 0.0, 0.0,
+                        "basket #" + IntegerToString(m_basketId) + " realized=" + DoubleToString(realized, 2));
+     }
+
+   // --- Lot Sizing ---
+   double            CalculateRawLot(const int levelIndex) const
+     {
+      if(InpDbLots == LOT_MULTIPLIER)
+         return BaseLots() * MathPow(InpMultiplier, levelIndex);
+      if(InpDbLots == LOT_RECOVERY)
+        {
+         double base = (m_nextRecoveryLot > 0.0) ? m_nextRecoveryLot : BaseLots();
+         return base * MathPow(InpMultiplier, levelIndex);
+        }
+      return BaseLots();
+     }
+
+   double            CalculateLotSize(const int levelIndex) const
+     {
+      double lot = m_market.NormalizeLot(CalculateRawLot(levelIndex), InpRoundLotsNearest);
+      double cap = PerOrderCap();
+      if(cap > 0.0 && lot > cap)
+         lot = m_market.NormalizeLot(cap, false);
+      return lot;
+     }
+
+   bool              CheckExposureAllows(const double lot, const int cmd,
+                                         const double totalAccountLots,
+                                         const double totalAccountNotional) const
+     {
+      if(lot <= 0.0)
+         return false;
+      if(InpMaxTotalLots > 0.0 && (totalAccountLots + lot) > (InpMaxTotalLots + LOT_EPSILON))
+         return false;
+
+      double price       = (cmd == OP_BUY) ? Ask : Bid;
+      double addNotional = m_market.OrderNotionalDeposit(lot, price);
+      if(InpMaxNotionalPerBook > 0.0 && (m_notional + addNotional) > InpMaxNotionalPerBook)
+         return false;
+      if(InpMaxNotionalTotal > 0.0 && (totalAccountNotional + addNotional) > InpMaxNotionalTotal)
+         return false;
+
+      if(AccountFreeMarginCheck(Symbol(), cmd, lot) <= 0.0)
+         return false;
+      return true;
+     }
+
+   // --- Safe Order Entry & Netting Probe ---
+   int               OpenProtectedMarketOrder(const int cmd, const double lot, const string comment,
+         const double totalAcctLots, const double totalAcctNotional)
+     {
+      if(!m_market.IsAtrValid() || !m_exec.IsTradeContextUsable())
+         return -1;
+      if(!CheckExposureAllows(lot, cmd, totalAcctLots, totalAcctNotional))
+         return -1;
+
+      int ownBefore = CountOwnOrders();
+      int oppBefore = (cmd == OP_BUY) ? m_sellCount : m_buyCount;
+
+      RefreshRates();
+      double entry = (cmd == OP_BUY) ? Ask : Bid;
+      double sl    = 0.0;
+      double tp    = 0.0;
+      if(InpHardSL_ATR > 0.0)
+         sl = (cmd == OP_BUY) ? (entry - m_market.AtrDistance(InpHardSL_ATR))
+              : (entry + m_market.AtrDistance(InpHardSL_ATR));
+      if(InpIndivTP > 0.0)
+         tp = (cmd == OP_BUY) ? (entry + m_market.AtrDistance(InpIndivTP))
+              : (entry - m_market.AtrDistance(InpIndivTP));
+
+      int ticket = m_exec.SendMarketAttempt(m_magic, cmd, lot, sl, tp, comment);
+      if(ticket > 0)
+        {
+         ProbeNetting(ownBefore, oppBefore);
+         double fillPrice = OrderSelect(ticket, SELECT_BY_TICKET) ? OrderOpenPrice() : entry;
+         m_logger.LogTrade(m_bookId, m_magic, "OPEN", ticket, lot, fillPrice, sl, tp, comment);
+         return ticket;
+        }
+
+      // Two-step Market Execution (ECN) fallback when broker rejects attached SL/TP on OrderSend
+      if(ticket == -2)
+        {
+         ticket = m_exec.SendMarketAttempt(m_magic, cmd, lot, 0.0, 0.0, comment);
+         if(ticket <= 0)
+            return -1;
+         if(m_exec.SafeOrderModify(m_bookId, m_magic, ticket, sl, tp, false))
+           {
+            ProbeNetting(ownBefore, oppBefore);
+            double fillPrice2 = OrderSelect(ticket, SELECT_BY_TICKET) ? OrderOpenPrice() : entry;
+            m_logger.LogTrade(m_bookId, m_magic, "OPEN-ECN", ticket, lot, fillPrice2, sl, tp, comment);
+            return ticket;
+           }
+         if(InpRequireBrokerSL)
+           {
+            if(OrderSelect(ticket, SELECT_BY_TICKET) &&
+               m_exec.SafeOrderClose(m_bookId, m_magic, ticket, OrderLots(), "unprotected-revert"))
+               return -1;
+            EnterProtectionFault("unprotected ECN order #" + IntegerToString(ticket));
+            return -1;
+           }
+         return ticket;
+        }
+      return -1;
+     }
+
+   void              ProbeNetting(const int ownBefore, const int oppBefore)
+     {
+      if(m_nettingDetected || m_bookId != BOOK_PENDULUM || oppBefore <= 0)
+         return;
+      RefreshCache();
+      int ownAfter = CountOwnOrders();
+      if(ownAfter == ownBefore + 1)
+         return;
+
+      m_nettingDetected = true;
+      m_stateReason     = "netting detected - pendulum blocked";
+      Alert("HOKKY V12 CRITICAL: Broker netted opposing positions (", ownBefore, " -> ", ownAfter, "). Pendulum disabled.");
+      m_logger.LogTrade(m_bookId, m_magic, "NETTING-FAULT", 0, 0.0, 0.0, 0.0, 0.0,
+                        IntegerToString(ownBefore) + "->" + IntegerToString(ownAfter));
+     }
+
+   // --- Trading Strategy Execution ---
+   void              ProcessTrading(const double totalAcctLots, const double totalAcctNotional)
+     {
+      if(!m_market.IsAtrValid() || !m_exec.IsTradeContextUsable())
+         return;
+      if(!InpAllowNewBaskets && !InpAllowAddons)
+         return;
+      if(m_initialTradesCount >= InpLoop)
+         return;
+      if(m_bookId == BOOK_PENDULUM && InpBlockOnNetting && m_nettingDetected)
+         return;
+      if(!m_market.IsWithinTradingHours() || m_market.IsQuietHour() || !m_market.SpreadAcceptable())
+         return;
+
+      int own = CountOwnOrders();
+      if(own == 0)
+        {
+         if(InpAllowNewBaskets && m_market.RegimeAllowsBook(m_bookId))
+            TryOpenInitialBasket(totalAcctLots, totalAcctNotional);
+         return;
+        }
+
+      if(own >= MaxLevel() || !InpAllowAddons)
+         return;
+
+      if(m_bookId == BOOK_PENDULUM)
+         ProcessPendulumAddons(totalAcctLots, totalAcctNotional);
+      else
+         ProcessClassicAddons(totalAcctLots, totalAcctNotional);
+     }
+
+   void              TryOpenInitialBasket(const double totalAcctLots, const double totalAcctNotional)
+     {
+      double close2 = iClose(Symbol(), Period(), 2);
+      double close1 = iClose(Symbol(), Period(), 1);
+      if(close2 <= 0.0 || close1 <= 0.0 || MathAbs(close2 - close1) < Point * 0.5)
+         return;
+
+      int cmd = (close2 > close1) ? OP_SELL : OP_BUY;
+      if(InpUseTrendFilter && !m_market.IsTrendAligned(cmd))
+         return;
+
+      if(InpAltGateMode == ALT_GATE_PER_BOOK && m_lastInitDirection != DIR_NONE && cmd == m_lastInitDirection)
+        {
+         m_logger.WarnThrottled(m_bookId, "L0 blocked by per-book alternation gate.");
+         return;
+        }
+      if(InpAltGateMode == ALT_GATE_SHARED)
+        {
+         int prevShared = m_persist.GetSharedLastDir();
+         if(prevShared != DIR_NONE && cmd == prevShared)
+           {
+            m_logger.WarnThrottled(m_bookId, "L0 blocked by shared alternation gate.");
+            return;
+           }
+        }
+
+      m_basketId++;
+      m_basketStart           = TimeCurrent();
+      m_basketActive          = true;
+      m_basketRealized        = 0.0;
+      m_activeBasketLevel     = 0;
+      m_postHarvestPrice      = 0.0;
+      m_postHarvestClosedSide = -1;
+      SaveBasketState();
+
+      double lot    = CalculateLotSize(0);
+      int    ticket = OpenProtectedMarketOrder(cmd, lot, BuildOrderComment(0), totalAcctLots, totalAcctNotional);
+      if(ticket > 0)
+        {
+         m_initialTradesCount++;
+         m_lastInitDirection = cmd;
+         m_persist.SetVal(m_persist.BookKey(m_bookId, GV_LASTDIR), (double)cmd);
+         m_persist.SetSharedLastDir(cmd);
+         RefreshCache();
+         m_previousOpenCount = CountOwnOrders();
+         m_protectionDirty   = true;
+        }
+      else
+         if(CountOwnOrders() == 0)
+           {
+            m_basketActive = false;
+            m_basketStart  = 0;
+            SaveBasketState();
+           }
+     }
+
+   void              ProcessClassicAddons(const double totalAcctLots, const double totalAcctNotional)
+     {
+      if(m_buyCount > 0 && m_sellCount > 0)
+         return;
+      double distance = m_market.AtrDistance(InpDistance);
+      if(distance <= 0.0)
+         return;
+
+      int  addonCmd    = -1;
+      bool hitDistance = false;
+      if(m_buyCount > 0 && m_buyNewestPrice > 0.0 && (m_buyNewestPrice - Ask) >= distance)
+        {
+         hitDistance = true;
+         addonCmd    = OP_BUY;
+        }
+      else
+         if(m_sellCount > 0 && m_sellNewestPrice > 0.0 && (Bid - m_sellNewestPrice) >= distance)
+           {
+            hitDistance = true;
+            addonCmd    = OP_SELL;
+           }
+
+      if(!hitDistance)
+         return;
+      if(InpUseTrendFilter && InpTrendFilterAddons && !m_market.IsTrendAligned(addonCmd))
+         return;
+
+      TryOpenAddon(addonCmd, totalAcctLots, totalAcctNotional);
+     }
+
+   void              ProcessPendulumAddons(const double totalAcctLots, const double totalAcctNotional)
+     {
+      if(!InpAllowBothDirections)
+         return;
+      if(m_lastHedgeOffset > 0 && (TimeCurrent() - m_lastHedgeOffset) < InpPostHarvestHoldSec)
+         return;
+
+      double distance = m_market.AtrDistance(InpDistance);
+      if(distance <= 0.0)
+         return;
+
+      int    newestType  = -1;
+      double anchorPrice = 0.0;
+
+      if(CHokkyUtil::IsNewerOrder(m_buyNewestTime, m_buyNewestTicket, m_sellNewestTime, m_sellNewestTicket))
+        {
+         newestType  = OP_BUY;
+         anchorPrice = m_buyNewestPrice;
+        }
+      else
+         if(m_sellCount > 0)
+           {
+            newestType  = OP_SELL;
+            anchorPrice = m_sellNewestPrice;
+           }
+
+      if(newestType < 0 || anchorPrice <= 0.0)
+         return;
+
+      int  addonCmd    = -1;
+      bool hitDistance = false;
+      if(newestType == OP_BUY)
+        {
+         double refPrice = (m_postHarvestClosedSide == OP_SELL && m_postHarvestPrice > 0.0)
+                           ? MathMin(anchorPrice, m_postHarvestPrice)
+                           : anchorPrice;
+         if((refPrice - Ask) >= distance)
+           {
+            hitDistance = true;
+            addonCmd    = OP_SELL;
+           }
+        }
+      else
+        {
+         double refPrice = (m_postHarvestClosedSide == OP_BUY && m_postHarvestPrice > 0.0)
+                           ? MathMax(anchorPrice, m_postHarvestPrice)
+                           : anchorPrice;
+         if((Bid - refPrice) >= distance)
+           {
+            hitDistance = true;
+            addonCmd    = OP_BUY;
+           }
+        }
+
+      if(!hitDistance)
+         return;
+      if(InpUseTrendFilter && InpTrendFilterAddons && !m_market.IsTrendAligned(addonCmd))
+         return;
+
+      TryOpenAddon(addonCmd, totalAcctLots, totalAcctNotional);
+     }
+
+   void              TryOpenAddon(const int cmd, const double totalAcctLots, const double totalAcctNotional)
+     {
+      int baseLevel = (CountOwnOrders() > 0) ? MathMax(m_maxOpenLevel, CountOwnOrders() - 1) : m_activeBasketLevel;
+      int newLevel  = MathMin(baseLevel + 1, MaxLevel() - 1);
+      if(CountOwnOrders() >= MaxLevel())
+         return;
+
+      double lot = CalculateLotSize(newLevel);
+      if(InpHaltAddonsWhenCapped && newLevel > 0)
+        {
+         double capLimit   = PerOrderCap();
+         double rawLot     = CalculateRawLot(newLevel);
+         bool   capClamped = (capLimit > 0.0 && rawLot >= capLimit - LOT_EPSILON);
+         if(capClamped)
+           {
+            double prevLot = CalculateLotSize(newLevel - 1);
+            if(lot <= prevLot + LOT_EPSILON)
+              {
+               m_logger.WarnThrottled(m_bookId, "Addon halted at level " + IntegerToString(newLevel) + " (per-order lot cap reached).");
+               return;
+              }
+           }
+        }
+
+      int ticket = OpenProtectedMarketOrder(cmd, lot, BuildOrderComment(newLevel), totalAcctLots, totalAcctNotional);
+      if(ticket > 0)
+        {
+         m_activeBasketLevel     = newLevel;
+         m_postHarvestPrice      = 0.0;
+         m_postHarvestClosedSide = -1;
+         SaveBasketState();
+         RefreshCache();
+         m_previousOpenCount = CountOwnOrders();
+         m_protectionDirty   = true;
+        }
+     }
+
+   // --- Hedge Offset, DD Reduction, Logical Exits & Trailing ---
+   void              ApplyHedgeOffset()
+     {
+      if(m_bookId != BOOK_PENDULUM || !InpUseHedgeOffset)
+         return;
+      if(m_pendingMode != CLOSE_NONE)
+         return;
+      if(InpBlockOnNetting && m_nettingDetected)
+         return;
+      if(m_buyCount == 0 || m_sellCount == 0)
+         return;
+      if((TimeCurrent() - m_lastHedgeOffset) < InpHedgeOffsetCooldown)
+         return;
+      if(InpHedgeOffsetMinProfit <= 0.0 || InpHedgeOffsetMaxLoss <= 0.0)
+         return;
+
+      double scale = 1.0;
+      if(InpHedgeOffsetUnit == UNIT_PCT_BAL)
+         scale = AccountBalance() / 100.0;
+      if(InpHedgeOffsetUnit == UNIT_PCT_EQ)
+         scale = AccountEquity()  / 100.0;
+
+      double minProfit = InpHedgeOffsetMinProfit * scale;
+      double maxLoss   = InpHedgeOffsetMaxLoss   * scale;
+
+      bool buyLosing  = (m_buyPL  <= -maxLoss);
+      bool sellLosing = (m_sellPL <= -maxLoss);
+      bool buyWin     = (m_buyPL  >=  minProfit);
+      bool sellWin    = (m_sellPL >=  minProfit);
+
+      if(buyLosing && sellWin)
+        {
+         m_lastHedgeOffset       = TimeCurrent();
+         m_postHarvestPrice      = Ask;
+         m_postHarvestClosedSide = OP_SELL;
+         m_logger.LogTrade(m_bookId, m_magic, "HEDGE-OFFSET", 0, 0.0, Ask, 0.0, 0.0,
+                           "harvest SELL +" + DoubleToString(m_sellPL, 2) + " vs BUY " + DoubleToString(m_buyPL, 2));
+         TriggerCloseSide(OP_SELL, "hedge offset: harvest winning SELL");
+        }
+      else
+         if(sellLosing && buyWin)
+           {
+            m_lastHedgeOffset       = TimeCurrent();
+            m_postHarvestPrice      = Bid;
+            m_postHarvestClosedSide = OP_BUY;
+            m_logger.LogTrade(m_bookId, m_magic, "HEDGE-OFFSET", 0, 0.0, Bid, 0.0, 0.0,
+                              "harvest BUY +" + DoubleToString(m_buyPL, 2) + " vs SELL " + DoubleToString(m_sellPL, 2));
+            TriggerCloseSide(OP_BUY, "hedge offset: harvest winning BUY");
+           }
+     }
+
+   void              ApplyDrawdownReduction()
+     {
+      if(!InpUseDrawdownReduction || m_pendingMode != CLOSE_NONE)
+         return;
+      if(m_buyCount == 0 || m_sellCount == 0)
+         return;
+      double netPL = m_buyPL + m_sellPL;
+      if(netPL >= InpDDReductionMinProfit)
+        {
+         m_logger.LogTrade(m_bookId, m_magic, "DD-REDUCTION", 0, 0.0, 0.0, 0.0, 0.0,
+                           "netPL=$" + DoubleToString(netPL, 2));
+         TriggerCloseAll("DD reduction: hedged basket net positive", false);
+        }
+     }
+
+   bool              ManageLogicalExits()
+     {
+      if(m_pendingMode != CLOSE_NONE || CountOwnOrders() == 0)
+         return false;
+
+      double basketTP = m_market.AtrDistance(InpTP);
+      double basketSL = m_market.AtrDistance(InpBasketSL_ATR);
+      double slBuf    = basketSL * InpBasketSLBufferPct;
+      double effBaskSL = (InpBasketSLBufferDir == SLBUF_EXTRA_ROOM) ? (basketSL + slBuf) : MathMax(0.0, basketSL - slBuf);
+
+      bool isDualLegged = (m_buyCount > 0 && m_sellCount > 0);
+
+      if(m_buyCount > 0)
+        {
+         if(InpUseBasketTP && basketTP > 0.0 && Bid >= (m_buyAvg + basketTP))
+           {
+            TriggerCloseSide(OP_BUY, "buy basket ATR TP");
+            return true;
+           }
+         if(InpUseBasketSL && effBaskSL > 0.0 && Bid <= (m_buyAvg - effBaskSL))
+           {
+            if(isDualLegged)
+               TriggerCloseAll("pendulum buy leg breached basket SL", false);
+            else
+               TriggerCloseSide(OP_BUY, "buy basket ATR SL");
+            return true;
+           }
+        }
+
+      if(m_sellCount > 0)
+        {
+         if(InpUseBasketTP && basketTP > 0.0 && Ask <= (m_sellAvg - basketTP))
+           {
+            TriggerCloseSide(OP_SELL, "sell basket ATR TP");
+            return true;
+           }
+         if(InpUseBasketSL && effBaskSL > 0.0 && Ask >= (m_sellAvg + effBaskSL))
+           {
+            if(isDualLegged)
+               TriggerCloseAll("pendulum sell leg breached basket SL", false);
+            else
+               TriggerCloseSide(OP_SELL, "sell basket ATR SL");
+            return true;
+           }
+        }
+
+      bool   acted   = false;
+      double softSL  = m_market.AtrDistance(InpSL);
+      double indivTP = m_market.AtrDistance(InpIndivTP);
+      double hardSL  = m_market.AtrDistance(InpHardSL_ATR);
+
+      for(int i = 0; i < m_buyCount; i++)
+        {
+         bool hitSoft = (softSL  > 0.0 && Bid <= (m_buys[i].openPrice - softSL));
+         bool hitTP   = (indivTP > 0.0 && Bid >= (m_buys[i].openPrice + indivTP));
+         bool hitHard = (hardSL  > 0.0 && Bid <= (m_buys[i].openPrice - hardSL));
+         if((hitSoft || hitTP || hitHard) &&
+            m_exec.SafeOrderClose(m_bookId, m_magic, m_buys[i].ticket, m_buys[i].lots, "logical-exit"))
+            acted = true;
+        }
+
+      for(int j = 0; j < m_sellCount; j++)
+        {
+         bool hitSoft = (softSL  > 0.0 && Ask >= (m_sells[j].openPrice + softSL));
+         bool hitTP   = (indivTP > 0.0 && Ask <= (m_sells[j].openPrice - indivTP));
+         bool hitHard = (hardSL  > 0.0 && Ask >= (m_sells[j].openPrice + hardSL));
+         if((hitSoft || hitTP || hitHard) &&
+            m_exec.SafeOrderClose(m_bookId, m_magic, m_sells[j].ticket, m_sells[j].lots, "logical-exit"))
+            acted = true;
+        }
+
+      if(InpUseTrailingStop)
+         ApplyTrailingStops();
+
+      return acted;
+     }
+
+   void              ApplyTrailingStops()
+     {
+      if(!m_market.IsAtrValid())
+         return;
+      double startDist = m_market.AtrDistance(InpTrailStartATR);
+      double trailDist = m_market.AtrDistance(InpTrailDistanceATR);
+      double stepPrice = InpTrailStepPoints * Point;
+      if(startDist <= 0.0 || trailDist <= 0.0)
+         return;
+
+      RefreshRates();
+      for(int i = 0; i < m_buyCount; i++)
+         TrailSingleOrder(m_buys[i], startDist, trailDist, stepPrice);
+      for(int j = 0; j < m_sellCount; j++)
+         TrailSingleOrder(m_sells[j], startDist, trailDist, stepPrice);
+     }
+
+   void              TrailSingleOrder(const SOrderRecord &ord, const double startDist,
+                                      const double trailDist, const double stepPrice)
+     {
+      bool   isBuy  = (ord.type == OP_BUY);
+      double profit = isBuy ? (Bid - ord.openPrice) : (ord.openPrice - Ask);
+      if(profit < startDist)
+         return;
+
+      double newSL = isBuy ? m_market.NormalizePrice(Bid - trailDist)
+                     : m_market.NormalizePrice(Ask + trailDist);
+      if(newSL <= 0.0)
+         return;
+      if(isBuy  && newSL <= ord.openPrice)
+         return;
+      if(!isBuy && newSL >= ord.openPrice)
+         return;
+
+      if(isBuy  && ord.currentSL > 0.0 && (newSL - ord.currentSL) < stepPrice)
+         return;
+      if(!isBuy && ord.currentSL > 0.0 && (ord.currentSL - newSL) < stepPrice)
+         return;
+
+      if(m_exec.SafeOrderModify(m_bookId, m_magic, ord.ticket, newSL, ord.currentTP, true))
+         m_logger.LogTrailThrottled(m_bookId, m_magic, ord.ticket, ord.lots,
+                                    isBuy ? Bid : Ask, newSL, ord.currentTP,
+                                    isBuy ? "buy trail" : "sell trail");
+     }
+
+   // --- Broker Protection Reconciliation (Repairs ONLY Missing Stops) ---
+   void              ReconcileBrokerProtection()
+     {
+      if(!m_protectionDirty && TimeCurrent() < m_nextRepairTime)
+         return;
+      if(!m_market.IsAtrValid() || !m_exec.IsTradeContextUsable())
+        {
+         m_nextRepairTime = TimeCurrent() + PROTECTION_REPAIR_BAD;
+         return;
+        }
+
+      RefreshRates();
+      bool allGood = true;
+      for(int i = 0; i < m_buyCount; i++)
+        {
+         if(!ReconcileSingleOrder(m_buys[i]))
+            allGood = false;
+         if(m_state == EA_CLOSE_ALL_PENDING || m_state == EA_PROTECTION_FAULT)
+            return;
+        }
+      for(int j = 0; j < m_sellCount; j++)
+        {
+         if(!ReconcileSingleOrder(m_sells[j]))
+            allGood = false;
+         if(m_state == EA_CLOSE_ALL_PENDING || m_state == EA_PROTECTION_FAULT)
+            return;
+        }
+
+      m_protectionDirty = !allGood;
+      m_nextRepairTime  = TimeCurrent() + (allGood ? PROTECTION_REPAIR_OK : PROTECTION_REPAIR_BAD);
+     }
+
+   bool              ReconcileSingleOrder(const SOrderRecord &ord)
+     {
+      bool needSL = (InpHardSL_ATR > 0.0 && ord.currentSL <= 0.0);
+      bool needTP = (InpIndivTP    > 0.0 && ord.currentTP <= 0.0);
+      if(!needSL && !needTP)
+         return true;
+
+      double sl = ord.currentSL;
+      double tp = ord.currentTP;
+      if(needSL)
+         sl = (ord.type == OP_BUY) ? (ord.openPrice - m_market.AtrDistance(InpHardSL_ATR))
+              : (ord.openPrice + m_market.AtrDistance(InpHardSL_ATR));
+      if(needTP)
+         tp = (ord.type == OP_BUY) ? (ord.openPrice + m_market.AtrDistance(InpIndivTP))
+              : (ord.openPrice - m_market.AtrDistance(InpIndivTP));
+
+      if(needSL && sl > 0.0)
+        {
+         bool breached = (ord.type == OP_BUY  && Bid <= sl) ||
+                         (ord.type == OP_SELL && Ask >= sl);
+         if(breached)
+           {
+            if(m_exec.SafeOrderClose(m_bookId, m_magic, ord.ticket, ord.lots, "naked-emergency-sl"))
+               return true;
+            EnterProtectionFault("naked order #" + IntegerToString(ord.ticket) + " breached SL & close failed");
+            return false;
+           }
+        }
+      return m_exec.SafeOrderModify(m_bookId, m_magic, ord.ticket, sl, tp, true);
+     }
+
+   // --- Per-Book Risk Stops ---
+   bool              CheckBookRiskStops()
+     {
+      int open = CountOwnOrders();
+      if(InpMaxBasketLossMoney > 0.0 && open > 0 && m_floatingPL <= -InpMaxBasketLossMoney)
+        {
+         TriggerRiskStop("basket money stop", InpCloseAllOnDDStop);
+         return true;
+        }
+      UpdateHistoryState(false);
+      if(InpMaxSessionDDPct > 0.0 && m_sessionDDPct >= InpMaxSessionDDPct)
+        {
+         TriggerRiskStop("session DD breach", InpCloseAllOnDDStop);
+         return true;
+        }
+      return false;
+     }
+
+   void              TriggerRiskStop(const string reason, const bool closeOrders)
+     {
+      m_stateReason = reason;
+      m_logger.LogTrade(m_bookId, m_magic, "RISKSTOP", 0, 0.0, 0.0, 0.0, 0.0, reason);
+      if(closeOrders && CountOwnOrders() > 0)
+         TriggerCloseAll(reason, true);
+      else
+         LatchEquityStop(reason);
+     }
+
+   // --- Async Close Finite State Machine ---
+   void              ClearPendingClose()
+     {
+      m_pendingMode       = CLOSE_NONE;
+      m_pendingSide       = -1;
+      m_pendingReason     = "";
+      m_pendingLatchAfter = false;
+      m_pendingStartTime  = 0;
+     }
+
+   void              TriggerCloseSide(const int side, const string reason)
+     {
+      if(m_pendingMode == CLOSE_ALL)
+         return;
+      m_pendingMode       = CLOSE_SIDE;
+      m_pendingSide       = side;
+      m_pendingReason     = reason;
+      m_pendingLatchAfter = false;
+      m_pendingStartTime  = TimeCurrent();
+      m_state             = EA_CLOSE_SIDE_PENDING;
+      m_stateReason       = reason;
+      m_logger.LogTrade(m_bookId, m_magic, "SIDE-EXIT", 0, 0.0, 0.0, 0.0, 0.0, reason);
+     }
+
+   void              TriggerCloseAll(const string reason, const bool latchAfter)
+     {
+      m_pendingMode       = CLOSE_ALL;
+      m_pendingSide       = -1;
+      m_pendingReason     = reason;
+      m_pendingLatchAfter = latchAfter;
+      m_pendingStartTime  = TimeCurrent();
+      m_state             = EA_CLOSE_ALL_PENDING;
+      m_stateReason       = reason;
+      m_logger.LogTrade(m_bookId, m_magic, "BASKET-EXIT", 0, 0.0, 0.0, 0.0, 0.0, reason);
+     }
+
+   void              EnterProtectionFault(const string reason)
+     {
+      m_state       = EA_PROTECTION_FAULT;
+      m_stateReason = reason;
+      Alert("HOKKY V12 [", CHokkyUtil::BookName(m_bookId), "]: ", reason);
+      if(CountOwnOrders() > 0)
+         TriggerCloseAll(reason, true);
+      else
+         LatchEquityStop(reason);
+     }
+
+   void              DriveCloseFSM()
+     {
+      if(m_state == EA_PROTECTION_FAULT && m_pendingMode == CLOSE_NONE)
+        {
+         if(CountOwnOrders() == 0)
+           {
+            LatchEquityStop(m_stateReason);
+            return;
+           }
+         TriggerCloseAll(m_stateReason, true);
+        }
+
+      if(m_pendingMode == CLOSE_NONE)
+         return;
+
+      if(m_pendingMode == CLOSE_SIDE)
+        {
+         bool done = ExecuteCloseSidePass(m_pendingSide);
+         if(done)
+           {
+            int remainingOpp = (m_pendingSide == OP_BUY) ? m_sellCount : m_buyCount;
+            int closedSide   = m_pendingSide;
+            if(remainingOpp > 0)
+              {
+               ClearPendingClose();
+               m_state       = EA_RUNNING;
+               m_stateReason = "side closed, basket live";
+               m_logger.LogTrade(m_bookId, m_magic, "SIDE-END", 0, 0.0, 0.0, 0.0, 0.0,
+                                 "side=" + CHokkyUtil::SideText(closedSide));
+              }
+            else
+              {
+               FinalizeBasket();
+               m_state = m_market.IsAtrValid() ? EA_RUNNING : EA_WAIT_ATR;
+              }
+           }
+         else
+            if(m_closeFailStreak > InpMaxCloseFailures)
+              {
+               Print("HOKKY V12 [", CHokkyUtil::BookName(m_bookId), "]: Escalating failed side-close to full close.");
+               TriggerCloseAll("side-close escalated: " + m_pendingReason, true);
+              }
+        }
+      else
+         if(m_pendingMode == CLOSE_ALL)
+           {
+            bool done = ExecuteCloseAllPass();
+            if(done && CountOwnOrders() == 0)
+              {
+               bool   latch  = m_pendingLatchAfter;
+               string reason = m_pendingReason;
+               FinalizeBasket();
+               if(latch)
+                  LatchEquityStop(reason);
+               else
+                 {
+                  m_state       = m_market.IsAtrValid() ? EA_RUNNING : EA_WAIT_ATR;
+                  m_stateReason = "basket closed";
+                 }
+              }
+           }
+     }
+
+   bool              ExecuteCloseSidePass(const int side)
+     {
+      if((side != OP_BUY && side != OP_SELL) || !m_exec.IsTradeContextUsable())
+         return false;
+      int target = (side == OP_BUY) ? m_buyCount : m_sellCount;
+      if(target == 0)
+         return true;
+
+      int failures = 0;
+      for(int i = OrdersTotal() - 1; i >= 0; i--)
+        {
+         if(!OrderSelect(i, SELECT_BY_POS, MODE_TRADES))
+            continue;
+         if(OrderType() != side || !m_exec.MatchesBookOrder(m_bookId, m_magic))
+            continue;
+         int    ticket = OrderTicket();
+         double lots   = OrderLots();
+         if(m_exec.SafeOrderClose(m_bookId, m_magic, ticket, lots, "close-side"))
+            RecordCloseLogged(ticket);
+         else
+            failures++;
+        }
+
+      RefreshCache();
+      int remaining = (side == OP_BUY) ? m_buyCount : m_sellCount;
+      if(remaining == 0)
+         m_closeFailStreak = 0;
+      else
+         m_closeFailStreak += MathMax(failures, 1);
+      return (remaining == 0);
+     }
+
+   bool              ExecuteCloseAllPass()
+     {
+      if(!m_exec.IsTradeContextUsable())
+         return false;
+
+      // Step 1: Pair opposing positions via OrderCloseBy to save spread & margin
+      if(InpUseOrderCloseBy && m_buyCount > 0 && m_sellCount > 0)
+        {
+         int pairAttempts = MathMin(m_buyCount, m_sellCount);
+         for(int p = 0; p < pairAttempts; p++)
+           {
+            RefreshCache();
+            if(m_buyCount == 0 || m_sellCount == 0)
+               break;
+            if(!m_exec.TryCloseHedgedPair(m_bookId, m_magic, m_buys[0].ticket, m_sells[0].ticket))
+               break;
+           }
+         RefreshCache();
+        }
+
+      // Step 2: Close all remaining tickets
+      int failures = 0;
+      for(int i = OrdersTotal() - 1; i >= 0; i--)
+        {
+         if(!OrderSelect(i, SELECT_BY_POS, MODE_TRADES))
+            continue;
+         int type = OrderType();
+         if((type != OP_BUY && type != OP_SELL) || !m_exec.MatchesBookOrder(m_bookId, m_magic))
+            continue;
+         int    ticket = OrderTicket();
+         double lots   = OrderLots();
+         if(m_exec.SafeOrderClose(m_bookId, m_magic, ticket, lots, "close-all"))
+            RecordCloseLogged(ticket);
+         else
+            failures++;
+        }
+
+      RefreshCache();
+      if(CountOwnOrders() == 0)
+         m_closeFailStreak = 0;
+      else
+         m_closeFailStreak += MathMax(failures, 1);
+      return (CountOwnOrders() == 0);
+     }
+
+   // --- Per-Tick Orchestration for This Isolated Book ---
+   void              OnBookTick(const bool newAtrBar, const double totalAcctLots, const double totalAcctNotional)
+     {
+      if(!m_enabled)
+         return;
+
+      if(newAtrBar)
+         m_protectionDirty = true;
+
+      if(m_cacheDirty || newAtrBar || (TimeCurrent() - m_lastCacheRefresh) >= CACHE_REFRESH_SEC)
+         RefreshCache();
+
+      if(InpUseRealtimeSessionDD)
+         RecomputeSessionDD();
+
+      if(m_previousOpenCount > 0 && CountOwnOrders() == 0)
+         FinalizeBasket();
+      m_previousOpenCount = CountOwnOrders();
+
+      UpdateHistoryState(false);
+
+      if(m_state == EA_CLOSE_SIDE_PENDING || m_state == EA_CLOSE_ALL_PENDING || m_state == EA_PROTECTION_FAULT)
+        {
+         DriveCloseFSM();
+         return;
+        }
+      if(m_state == EA_VERSION_MISMATCH)
+         return;
+
+      CheckLatchRelease();
+      if(IsEquityStopLatched())
+        {
+         m_state = EA_DD_LATCHED;
+         return;
+        }
+
+      if(CheckBookRiskStops())
+         return;
+
+      if(!m_market.IsAtrValid())
+        {
+         m_state       = EA_WAIT_ATR;
+         m_stateReason = "waiting for ATR";
+         return;
+        }
+
+      if(m_bookId == BOOK_PENDULUM)
+         ApplyHedgeOffset();
+      ApplyDrawdownReduction();
+
+      if(ManageLogicalExits())
+        {
+         RefreshCache();
+         return;
+        }
+
+      ReconcileBrokerProtection();
+      if(m_state == EA_PROTECTION_FAULT || m_state == EA_CLOSE_ALL_PENDING)
+         return;
+
+      m_state       = EA_RUNNING;
+      m_stateReason = "monitoring";
+
+      if(Time[0] != m_lastBarTime)
+        {
+         m_lastBarTime = Time[0];
+         ProcessTrading(totalAcctLots, totalAcctNotional);
+        }
+     }
+  };
+
+//====================================================================
+// 9. MVC READ-ONLY CHART DASHBOARD PRESENTER
+//====================================================================
+class CDashboardView
+  {
+private:
+   string            m_objPrefix;
+   datetime          m_lastRender;
+
+   void              SetLabel(const string id, const int x, const int y,
+                              const string text, const color clr, const int fontSize) const
+     {
+      string name = m_objPrefix + id;
+      if(ObjectFind(0, name) < 0)
+        {
+         if(!ObjectCreate(0, name, OBJ_LABEL, 0, 0, 0))
+            return;
+         ObjectSetInteger(0, name, OBJPROP_CORNER,     CORNER_LEFT_UPPER);
+         ObjectSetInteger(0, name, OBJPROP_XDISTANCE,  x);
+         ObjectSetInteger(0, name, OBJPROP_YDISTANCE,  y);
+         ObjectSetInteger(0, name, OBJPROP_SELECTABLE, 0);
+         ObjectSetInteger(0, name, OBJPROP_HIDDEN,     1);
+         ObjectSetString(0,  name, OBJPROP_FONT,       "Consolas");
+        }
+      ObjectSetInteger(0, name, OBJPROP_FONTSIZE, fontSize);
+      ObjectSetInteger(0, name, OBJPROP_COLOR,    clr);
+      ObjectSetString(0,  name, OBJPROP_TEXT,     text);
+     }
+
+public:
+                     CDashboardView()
+     {
+      m_objPrefix  = "";
+      m_lastRender = 0;
+     }
+
+   void              Init(const int classicMagic)
+     {
+      m_objPrefix = "HK12_" + IntegerToString(classicMagic) + "_";
+     }
+
+   void              Cleanup()
+     {
+      if(m_objPrefix != "")
+         ObjectsDeleteAll(ChartID(), m_objPrefix);
+     }
+
+   void              Render(const CMarketContext &market, const CBookEngine &classic,
+                            const CBookEngine &pendulum, const CPersistenceManager &persist,
+                            const bool force)
+     {
+      if(!InpUseDashboard)
+         return;
+      if(!force && (TimeCurrent() - m_lastRender) < DASHBOARD_THROTTLE_SEC)
+         return;
+      m_lastRender = TimeCurrent();
+
+      int    x         = 12, y = 22, dy = 16, line = 0;
+      string adxStr    = market.IsAdxValid() ? DoubleToString(market.GetAdx(), 1) : "n/a";
+      bool   clasLive  = (classic.IsEnabled()  && market.RegimeAllowsClassic());
+      bool   pendLive  = (pendulum.IsEnabled() && market.RegimeAllowsPendulum());
+
+      SetLabel("00", x, y + dy * line++,
+               "HOKKY V12 CLEAN | " + Symbol() + " M" + IntegerToString(Period()) +
+               " | ADX(" + IntegerToString((int)InpTrendTimeframe) + "m)=" + adxStr +
+               " [Split " + DoubleToString(InpADXThreshold, 1) + "]",
+               clrWhite, 9);
+
+      SetLabel("01", x, y + dy * line++,
+               "REGIME  CLASSIC: " + (classic.IsEnabled() ? (clasLive ? "ACTIVE" : "standby") : "OFF") +
+               "    PENDULUM: " + (pendulum.IsEnabled() ? (pendLive ? "ACTIVE" : "standby") : "OFF"),
+               clasLive ? clrDodgerBlue : (pendLive ? clrTomato : clrSilver), 9);
+
+      RenderBookBlock("10", x, y, dy, line, classic,  clrDodgerBlue);
+      RenderBookBlock("14", x, y, dy, line, pendulum, clrTomato);
+
+      int    totOrders   = classic.CountOwnOrders() + pendulum.CountOwnOrders();
+      double totLots     = classic.GetTotalLots()   + pendulum.GetTotalLots();
+      double totFloat    = classic.GetFloatingPL()  + pendulum.GetFloatingPL();
+      double totNotional = classic.GetNotional()    + pendulum.GetNotional();
+      double marginLvl   = (AccountMargin() > 0.0)  ? (AccountEquity() / AccountMargin() * 100.0) : 0.0;
+
+      SetLabel("20", x, y + dy * line++,
+               "ACC ord=" + IntegerToString(totOrders) +
+               "  lots=" + DoubleToString(totLots, 2) + "/" + DoubleToString(InpMaxTotalLots, 2) +
+               "  float=$" + DoubleToString(totFloat, 2) +
+               "  not=$" + DoubleToString(totNotional, 0) +
+               "  margin=" + (marginLvl > 0.0 ? DoubleToString(marginLvl, 1) + "%" : "n/a"),
+               clrSilver, 9);
+
+      string gateInfo = "DISABLED (Trend-Safe)";
+      if(InpAltGateMode == ALT_GATE_SHARED)
+        {
+         int gd = persist.GetSharedLastDir();
+         gateInfo = "SHARED next=" + (gd == OP_BUY ? "SELL" : (gd == OP_SELL ? "BUY" : "ANY"));
+        }
+      else
+         if(InpAltGateMode == ALT_GATE_PER_BOOK)
+           {
+            gateInfo = "PER-BOOK";
+           }
+
+      SetLabel("21", x, y + dy * line++,
+               "L0 Gate: " + gateInfo +
+               " | Spread: " + DoubleToString(market.CurrentSpreadPoints(), 1) + " pts" +
+               " | CloseBy: " + (InpUseOrderCloseBy ? "ON" : "OFF"),
+               clrGold, 8);
+
+      ChartRedraw();
+     }
+
+private:
+   void              RenderBookBlock(const string baseId, const int x, const int y, const int dy,
+                                     int &line, const CBookEngine &bk, const color accent) const
+     {
+      color headClr = bk.IsEnabled() ? accent : clrGray;
+      string pendStr = (bk.GetPendingMode() == CLOSE_NONE) ? "none"
+                       : ((bk.GetPendingMode() == CLOSE_SIDE) ? "side" : "all");
+
+      SetLabel(baseId + "a", x, y + dy * line++,
+               CHokkyUtil::BookName(bk.GetBookId()) +
+               " [magic " + IntegerToString(bk.GetMagic()) + "] " +
+               CHokkyUtil::StateText(bk.GetState()) +
+               (bk.IsEquityStopLatched() ? " (LATCHED)" : "") +
+               " - " + bk.GetStateReason(),
+               headClr, 9);
+
+      SetLabel(baseId + "b", x, y + dy * line++,
+               "  ord=" + IntegerToString(bk.CountOwnOrders()) +
+               " (B" + IntegerToString(bk.GetBuyCount()) + "/S" + IntegerToString(bk.GetSellCount()) + ")" +
+               "  lots=" + DoubleToString(bk.GetTotalLots(), 2) +
+               "  float=$" + DoubleToString(bk.GetFloatingPL(), 2) +
+               "  notional=$" + DoubleToString(bk.GetNotional(), 0) +
+               "  lvl=" + IntegerToString(bk.GetActiveLevel() + (bk.CountOwnOrders() > 0 ? 1 : 0)) + "/" + IntegerToString(bk.MaxLevel()),
+               clrSilver, 8);
+
+      SetLabel(baseId + "c", x, y + dy * line++,
+               "  sessDD=" + DoubleToString(bk.GetSessionDDPct(), 2) + "%/" + DoubleToString(InpMaxSessionDDPct, 1) + "%" +
+               "  basket #" + IntegerToString(bk.GetBasketId()) + (bk.IsBasketActive() ? " [LIVE]" : " [idle]") +
+               "  pending=" + pendStr +
+               "  closeFails=" + IntegerToString(bk.GetCloseFailStreak()) +
+               (bk.IsNettingDetected() ? " [NETTING!]" : ""),
+               bk.IsNettingDetected() ? clrRed : clrSilver, 8);
+     }
+  };
+
+//====================================================================
+// 10. APPLICATION SUPERVISOR (FACADE)
+//====================================================================
+class CHokkySupervisor
+  {
+private:
+   CHokkyLogger        m_logger;
+   CMarketContext      m_market;
+   CPersistenceManager m_persist;
+   CTradeExecutor      m_exec;
+   CBookEngine         m_books[BOOK_COUNT];
+   CDashboardView      m_dashboard;
+
+   bool              ValidateInputs() const
+     {
+      if(InpMagicNumber < 0)
+         return false;
+      if(InpATRPeriod < 1 || InpDistance <= 0.0)
+         return false;
+      if(InpTP < 0.0 || InpIndivTP < 0.0 || InpBasketSL_ATR < 0.0)
+         return false;
+      if(InpSL < 0.0 || InpHardSL_ATR < 0.0)
+         return false;
+      if(InpLots <= 0.0 || InpMultiplier < 1.0 || InpMaxLevel < 1)
+         return false;
+      if(InpStartTrade < 0 || InpStartTrade > 23)
+         return false;
+      if(InpEndTrade   < 0 || InpEndTrade   > 24)
+         return false;
+      if(InpSlippage   < 0 || InpExitSlippage < 0)
+         return false;
+      if(InpLeaseStaleSeconds < 5)
+         return false;
+      if(InpRequireBrokerSL && InpHardSL_ATR <= 0.0)
+         return false;
+      if(InpUseBasketTP && InpTP <= 0.0)
+         return false;
+      if(InpUseTrailingStop && InpTrailDistanceATR <= 0.0)
+         return false;
+      if(InpUseTrailingStop && InpTrailStartATR < InpTrailDistanceATR)
+         return false;
+      if(InpMaxOrderLot <= 0.0 || InpHedgeOffsetMaxLoss <= 0.0)
+         return false;
+      if(InpUseADXRegime && InpADXThreshold <= 0.0)
+         return false;
+      if(InpUseQuietHours &&
+         (InpQuietStartHour < 0 || InpQuietStartHour > 23 ||
+          InpQuietEndHour   < 0 || InpQuietEndHour   > 24))
+         return false;
+      if(InpMaxBasketLossMoney < 0.0 || InpDDReductionMinProfit < 0.0)
+         return false;
+      if(InpBasketSLBufferPct  < 0.0 || InpBasketSLBufferPct >= 1.0)
+         return false;
+
+      if(m_market.NormalizeLot(m_books[BOOK_CLASSIC].BaseLots(), InpRoundLotsNearest) <= 0.0)
+         return false;
+      if(m_books[BOOK_PENDULUM].IsEnabled() &&
+         m_market.NormalizeLot(m_books[BOOK_PENDULUM].BaseLots(), InpRoundLotsNearest) <= 0.0)
+         return false;
+      return true;
+     }
+
+   bool              CheckAccountWideRiskStops()
+     {
+      if(InpMinEquity > 0.0 && AccountEquity() <= InpMinEquity)
+        {
+         TriggerAllBooksRiskStop("account equity floor", InpCloseAllOnDDStop);
+         return true;
+        }
+      if(InpMinMarginLevel > 0.0 && AccountMargin() > 0.0 &&
+         (AccountEquity() / AccountMargin() * 100.0) <= InpMinMarginLevel)
+        {
+         TriggerAllBooksRiskStop("account margin level breach", true);
+         return true;
+        }
+      if(InpMaxDrawdownPct <= 0.0)
+         return false;
+
+      double balance = AccountBalance();
+      if(balance <= 0.0)
+         return false;
+
+      double floating = m_books[BOOK_CLASSIC].GetFloatingPL() + m_books[BOOK_PENDULUM].GetFloatingPL();
+      double ddPct    = (InpDDMode == DD_EA_FLOATING)
+                        ? MathMax(0.0, -floating / balance * 100.0)
+                        : MathMax(0.0, (balance - AccountEquity()) / balance * 100.0);
+
+      if(ddPct >= InpMaxDrawdownPct)
+        {
+         TriggerAllBooksRiskStop("account drawdown breach", InpCloseAllOnDDStop);
+         return true;
+        }
+      return false;
+     }
+
+   void              TriggerAllBooksRiskStop(const string reason, const bool closeOrders)
+     {
+      for(int b = 0; b < BOOK_COUNT; b++)
+         if(m_books[b].IsEnabled())
+            m_books[b].TriggerRiskStop(reason, closeOrders);
+     }
+
+public:
+   int               Init()
+     {
+      MathSrand((int)GetTickCount());
+      int ownerToken = (int)(GetTickCount() % 100000000) + MathRand() + 1;
+
+      int classicMagic  = 0;
+      int pendulumMagic = 0;
+      CPersistenceManager::ResolveMagics(classicMagic, pendulumMagic);
+
+      m_exec.Init(&m_market, &m_logger);
+      m_persist.InitNamespaces(classicMagic, pendulumMagic, ownerToken);
+
+      m_books[BOOK_CLASSIC].Setup(BOOK_CLASSIC,   InpUseClassicEngine,  classicMagic,
+                                  &m_market, &m_persist, &m_exec, &m_logger);
+      m_books[BOOK_PENDULUM].Setup(BOOK_PENDULUM, InpUsePendulumEngine, pendulumMagic,
+                                   &m_market, &m_persist, &m_exec, &m_logger);
+
+      if(!m_books[BOOK_CLASSIC].IsEnabled() && !m_books[BOOK_PENDULUM].IsEnabled())
+        {
+         Print("HOKKY V12 init failed: Both Classic and Pendulum engines are disabled.");
+         return INIT_PARAMETERS_INCORRECT;
+        }
+
+      if(!ValidateInputs())
+        {
+         Print("HOKKY V12 init failed: Invalid input parameters.");
+         return INIT_PARAMETERS_INCORRECT;
+        }
+
+      if(InpCheckNettingAtInit && InpBlockOnNetting && m_books[BOOK_PENDULUM].IsEnabled())
+        {
+         bool isNetting = false;
+#ifdef __MQL5__
+         isNetting = (AccountInfoInteger(ACCOUNT_MARGIN_MODE) == ACCOUNT_MARGIN_MODE_RETAIL_NETTING);
+#endif
+         if(isNetting)
+           {
+            Print("HOKKY V12: Netting account detected at init. Disabling Pendulum engine.");
+            m_books[BOOK_PENDULUM].SetEnabled(false);
+           }
+        }
+
+      if(!m_persist.AcquireLeases())
+        {
+         Print("HOKKY V12 init failed: Another active instance holds the lease for this symbol/magic.");
+         return INIT_FAILED;
+        }
+
+      for(int b = 0; b < BOOK_COUNT; b++)
+         m_books[b].RefreshCache();
+
+      int totalOwnOrders = m_books[BOOK_CLASSIC].CountOwnOrders() + m_books[BOOK_PENDULUM].CountOwnOrders();
+      if(!m_persist.VerifyOrUpdateVersionStamp(totalOwnOrders))
+        {
+         for(int v = 0; v < BOOK_COUNT; v++)
+            m_books[v].SetState(EA_VERSION_MISMATCH, "version mismatch");
+         m_persist.ReleaseAllLeases();
+         return INIT_FAILED;
+        }
+
+      for(int bLoad = 0; bLoad < BOOK_COUNT; bLoad++)
+         m_books[bLoad].LoadState();
+
+      if(InpPurgeStateOnInit)
+        {
+         if(totalOwnOrders > 0)
+           {
+            Print("HOKKY V12 init failed: Cannot purge persistent state while orders are open.");
+            m_persist.ReleaseAllLeases();
+            return INIT_PARAMETERS_INCORRECT;
+           }
+         for(int bPurge = 0; bPurge < BOOK_COUNT; bPurge++)
+           {
+            m_persist.PurgeBookState(bPurge);
+            m_books[bPurge].LoadState();
+           }
+         m_persist.PurgeSharedDir();
+        }
+
+      for(int bCmd = 0; bCmd < BOOK_COUNT; bCmd++)
+        {
+         if(!m_books[bCmd].ApplyStateCommand())
+           {
+            m_persist.ReleaseAllLeases();
+            return INIT_PARAMETERS_INCORRECT;
+           }
+        }
+
+      m_market.Update(true);
+
+      for(int bStart = 0; bStart < BOOK_COUNT; bStart++)
+        {
+         if(m_books[bStart].IsEnabled())
+            m_books[bStart].RestoreOrCreateBasket();
+         m_books[bStart].UpdateHistoryState(true);
+
+         if(m_books[bStart].IsEquityStopLatched())
+            m_books[bStart].SetState(EA_DD_LATCHED, "persistent latch");
+         else
+            if(!m_market.IsAtrValid())
+               m_books[bStart].SetState(EA_WAIT_ATR, "waiting for ATR");
+            else
+               m_books[bStart].SetState(EA_RUNNING, "monitoring");
+        }
+
+      m_logger.Init();
+      m_dashboard.Init(classicMagic);
+      EventSetTimer(1);
+      m_persist.UpdateHeartbeat();
+      m_dashboard.Render(m_market, m_books[BOOK_CLASSIC], m_books[BOOK_PENDULUM], m_persist, true);
+
+      Print("HOKKY V12 Clean initialized. Classic magic=", classicMagic, " Pendulum magic=", pendulumMagic);
+      return INIT_SUCCEEDED;
+     }
+
+   void              Deinit()
+     {
+      EventKillTimer();
+      m_logger.Close();
+      m_persist.ReleaseAllLeases();
+      m_dashboard.Cleanup();
+     }
+
+   void              OnTimerTick()
+     {
+      if(!m_persist.UpdateHeartbeat())
+        {
+         for(int k = 0; k < BOOK_COUNT; k++)
+            m_books[k].SetState(EA_PROTECTION_FAULT, "lease lost");
+         return;
+        }
+      m_persist.TouchVariables();
+      m_logger.Flush(false);
+
+      for(int b = 0; b < BOOK_COUNT; b++)
+        {
+         if(!m_books[b].IsEnabled())
+            continue;
+         ENUM_EA_STATE st = m_books[b].GetState();
+         if(st == EA_CLOSE_SIDE_PENDING || st == EA_CLOSE_ALL_PENDING || st == EA_PROTECTION_FAULT)
+            m_books[b].DriveCloseFSM();
+         else
+            m_books[b].CheckLatchRelease();
+        }
+      m_dashboard.Render(m_market, m_books[BOOK_CLASSIC], m_books[BOOK_PENDULUM], m_persist, false);
+     }
+
+   void              OnMarketTick()
+     {
+      if(!m_persist.UpdateHeartbeat())
+        {
+         for(int k = 0; k < BOOK_COUNT; k++)
+            m_books[k].SetState(EA_PROTECTION_FAULT, "lease lost");
+         return;
+        }
+
+      bool newAtrBar = m_market.Update(false);
+
+      for(int bRef = 0; bRef < BOOK_COUNT; bRef++)
+        {
+         if(m_books[bRef].IsEnabled() &&
+            (m_books[bRef].CountOwnOrders() > 0 || newAtrBar))
+            m_books[bRef].RefreshCache();
+        }
+
+      if(CheckAccountWideRiskStops())
+        {
+         for(int bClose = 0; bClose < BOOK_COUNT; bClose++)
+            if(m_books[bClose].IsEnabled())
+               m_books[bClose].DriveCloseFSM();
+         m_dashboard.Render(m_market, m_books[BOOK_CLASSIC], m_books[BOOK_PENDULUM], m_persist, false);
+         return;
+        }
+
+      // Execute each book independently — a latched book NEVER starves its sibling engine!
+      for(int b = 0; b < BOOK_COUNT; b++)
+        {
+         if(!m_books[b].IsEnabled())
+            continue;
+         double totLots     = m_books[BOOK_CLASSIC].GetTotalLots()  + m_books[BOOK_PENDULUM].GetTotalLots();
+         double totNotional = m_books[BOOK_CLASSIC].GetNotional()   + m_books[BOOK_PENDULUM].GetNotional();
+         m_books[b].OnBookTick(newAtrBar, totLots, totNotional);
+        }
+
+      m_dashboard.Render(m_market, m_books[BOOK_CLASSIC], m_books[BOOK_PENDULUM], m_persist, false);
+     }
+  };
+
+//====================================================================
+// 11. MQL4 GLOBAL ENTRY POINTS
+//====================================================================
+CHokkySupervisor g_app;
+
+//+------------------------------------------------------------------+
+//|                                                                  |
+//+------------------------------------------------------------------+
+int OnInit()
+  {
+   return g_app.Init();
   }
 
 //+------------------------------------------------------------------+
@@ -261,1765 +3229,23 @@ int OnInit()
 //+------------------------------------------------------------------+
 void OnDeinit(const int reason)
   {
-   EventKillTimer();
-   ReleaseInstanceLease();
-   DeleteOwnObjects();
+   g_app.Deinit();
   }
 
 //+------------------------------------------------------------------+
-//| TIMER: heartbeat + non-blocking close-all FSM + dashboard         |
-//+------------------------------------------------------------------+
-void OnTimer()
-  {
-   UpdateHeartbeat();
-   if(g_leaseLost)
-      return;
-   TouchPersistentState();
-
-   if(g_state == EA_CLOSE_ALL_PENDING || g_state == EA_PROTECTION_FAULT)
-     {
-      DriveCloseAllFSM();
-      UpdateDashboardThrottled();
-      return;
-     }
-   CheckLatchRelease();
-   if(InpUseDashboard && TimeCurrent() - g_lastDashboard >= 5)
-     {
-      g_lastDashboard = TimeCurrent();
-      UpdateDashboard();
-     }
-  }
-
-//+------------------------------------------------------------------+
-//| TICK: main pipeline                                               |
+//|                                                                  |
 //+------------------------------------------------------------------+
 void OnTick()
   {
-   UpdateHeartbeat();
-   if(g_leaseLost)
-      return;
-
-   bool newBar = UpdateATR(false);
-   RefreshCache();
-
-   int openCount = g_buyCount + g_sellCount;
-   if(g_previousOpenCount > 0 && openCount == 0)
-      FinalizeBasket();
-   g_previousOpenCount = openCount;
-   UpdateHistoryState(false);
-
-   if(g_state == EA_CLOSE_ALL_PENDING || g_state == EA_PROTECTION_FAULT)
-     {
-      DriveCloseAllFSM();
-      UpdateDashboardThrottled();
-      return;
-     }
-
-   CheckLatchRelease();
-   if(IsEquityStopLatched())
-     {
-      g_state = EA_DD_LATCHED;
-      UpdateDashboardThrottled();
-      return;
-     }
-   if(CheckRiskStops())
-     {
-      UpdateDashboardThrottled();
-      return;
-     }
-   if(!g_atrValid)
-     {
-      g_state = EA_WAIT_ATR;
-      UpdateDashboardThrottled();
-      return;
-     }
-
-// Hedge offset (DD reduction) - runs every tick, throttled internally
-   ApplyHedgeOffset();
-
-// Logical exits & trailing stops
-   if(ManageLogicalExits())
-     {
-      RefreshCache();
-      UpdateDashboardThrottled();
-      return;
-     }
-
-   if(newBar)
-      g_protectionDirty = true;
-   if(g_protectionDirty || TimeCurrent() >= g_nextRepairTime)
-      ReconcileBrokerProtection();
-
-   if(g_state == EA_PROTECTION_FAULT || g_state == EA_CLOSE_ALL_PENDING)
-     {
-      UpdateDashboardThrottled();
-      return;
-     }
-
-   g_state = EA_RUNNING;
-   g_stateReason = "monitoring";
-
-// Entry logic on new bar only
-   if(Time[0] != g_lastBarTime)
-     {
-      g_lastBarTime = Time[0];
-      ProcessTrading();
-     }
-   UpdateDashboardThrottled();
-  }
-
-//+------------------------------------------------------------------+
-//| FSM: non-blocking close-all driver                               |
-//+------------------------------------------------------------------+
-void DriveCloseAllFSM()
-  {
-   bool protectionFault = (g_state == EA_PROTECTION_FAULT);
-   if(CloseAllOwnOrdersPass())
-     {
-      RefreshCache();
-      if(g_buyCount + g_sellCount == 0)
-        {
-         FinalizeBasket();
-         if(g_latchAfterClose || protectionFault)
-            LatchEquityStop(g_stateReason);
-         else
-           {
-            g_state = g_atrValid ? EA_RUNNING : EA_WAIT_ATR;
-            g_stateReason = "basket closed";
-           }
-         g_latchAfterClose = false;
-        }
-     }
-  }
-
-//+------------------------------------------------------------------+
-//| VALIDATION                                                        |
-//+------------------------------------------------------------------+
-bool ValidateInputs()
-  {
-   if(InpMagicNumber < 0 || InpATRPeriod < 1 || InpDistance <= 0.0)
-      return InitError("Invalid ATR/Magic");
-   if(InpTP < 0.0 || InpIndivTP < 0.0 || InpBasketSL_ATR < 0.0 || InpSL < 0.0 || InpHardSL_ATR < 0.0)
-      return InitError("ATR distance < 0");
-   if(InpLots <= 0.0 || InpMultiplier < 1.0 || InpMaxLevel < 1)
-      return InitError("Lot/Grid invalid");
-   if(InpStartTrade < 0 || InpStartTrade > 23)
-      return InitError("InpStartTrade must be 0..23");
-   if(InpEndTrade < 0 || InpEndTrade > 24)
-      return InitError("InpEndTrade must be 0..24");
-   if(InpLeaseStaleSeconds < 5)
-      return InitError("InpLeaseStaleSeconds must be >= 5");
-   if(InpRequireBrokerSL && InpHardSL_ATR <= 0.0)
-      return InitError("InpRequireBrokerSL requires InpHardSL_ATR > 0");
-   if(InpUseBasketTP && InpTP <= 0.0)
-      return InitError("InpTP must be > 0 when basket TP is enabled");
-   if(InpUseTrailingStop && InpTrailDistanceATR <= 0.0)
-      return InitError("Trailing requires InpTrailDistanceATR > 0");
-   if(InpUseTrailingStop && InpTrailStartATR < InpTrailDistanceATR)
-      return InitError("TrailStartATR must be >= TrailDistanceATR");
-   if(NormalizeLotDown(InpLots) <= 0.0)
-      return InitError("InpLots below broker minimum");
-// Informational (not fatal): COOLDOWN mode with zero cooldown = permanent latch.
-   if(InpDDResetMode == EQRESET_COOLDOWN && InpDDCooldownMin <= 0)
-      Print("HOKKY V5: DDCooldownMin<=0 with COOLDOWN mode => DD latch is PERMANENT until manual STATE_RESET_DD_LATCH.");
-// Informational: hedge mode needs a hedging account.
-   if(InpHedgeMode)
-      Print("HOKKY V5: HedgeMode is ON. Ensure the account is a HEDGING (non-netting) account.");
-
-   bool hasExit = ((InpUseBasketTP && InpTP > 0.0) || (InpUseBasketSL && InpBasketSL_ATR > 0.0) ||
-                   (InpIndivTP > 0.0) || (InpSL > 0.0) || (InpHardSL_ATR > 0.0) ||
-                   (InpUseTrailingStop) ||
-                   (InpMaxDrawdownPct > 0.0) || (InpMaxSessionDDPct > 0.0) ||
-                   (InpMinEquity > 0.0) || (InpMaxBasketLossMoney > 0.0) || (InpMinMarginLevel > 0.0));
-   if(!hasExit)
-      return InitError("No exit or drawdown mechanism is enabled");
-   return(true);
-  }
-
-bool InitError(string text) { Print("Parameter error: ", text); return(false); }
-
-//+------------------------------------------------------------------+
-//| IDENTITY & LEASE                                                  |
-//+------------------------------------------------------------------+
-bool ResolveMagic()
-  {
-   string accountKey = IntegerToString(AccountNumber());
-   string serverKey  = IntegerToString(PositiveHash(AccountServer()));
-   string symbolKey  = IntegerToString(PositiveHash(Symbol()));
-   g_magicGV = "H5M_" + accountKey + "_" + serverKey + "_" + symbolKey;
-   if(InpMagicNumber > 0)
-     {
-      g_magic = InpMagicNumber;
-      return(true);
-     }
-   if(GlobalVariableCheck(g_magicGV))
-      g_magic = (int)GlobalVariableGet(g_magicGV);
-   else
-     {
-      g_magic = GenerateMagicNumber(Symbol() + AccountServer() + IntegerToString(AccountNumber()));
-      GlobalVariableSet(g_magicGV, (double)g_magic);
-      GlobalVariablesFlush();
-     }
-   return(g_magic > 0);
+   g_app.OnMarketTick();
   }
 
 //+------------------------------------------------------------------+
 //|                                                                  |
 //+------------------------------------------------------------------+
-void BuildPersistentNames()
+void OnTimer()
   {
-   string root = "H5_" + IntegerToString(AccountNumber()) + "_" +
-                 IntegerToString(PositiveHash(AccountServer())) + "_" +
-                 IntegerToString(PositiveHash(Symbol())) + "_" +
-                 IntegerToString(g_magic) + "_";
-   g_prefix    = root;
-   g_ownerGV   = root + "OWN";
-   g_beatGV    = root + "BEAT";
-   g_objPrefix = InpObjectPrefix + IntegerToString(g_magic) + "_";
-  }
-
-//+------------------------------------------------------------------+
-//|                                                                  |
-//+------------------------------------------------------------------+
-bool AcquireInstanceLease()
-  {
-   datetime now = TimeLocal();
-   if(!GlobalVariableCheck(g_ownerGV))
-      GlobalVariableSet(g_ownerGV, 0.0);
-   if(!GlobalVariableCheck(g_beatGV))
-      GlobalVariableSet(g_beatGV, 0.0);
-   double observed = GlobalVariableGet(g_ownerGV);
-   datetime beat = (datetime)GlobalVariableGet(g_beatGV);
-   if(observed != 0.0 && (now - beat) < InpLeaseStaleSeconds)
-      return(false);
-   if(!GlobalVariableSetOnCondition(g_ownerGV, (double)g_ownerToken, observed))
-      return(false);
-   GlobalVariableSet(g_beatGV, (double)now);
-   GlobalVariablesFlush();
-   g_lockOwned = true;
-   return(true);
-  }
-
-//+------------------------------------------------------------------+
-//|                                                                  |
-//+------------------------------------------------------------------+
-void UpdateHeartbeat()
-  {
-   if(!g_lockOwned)
-      return;
-   if((int)GlobalVariableGet(g_ownerGV) != g_ownerToken)
-     {
-      g_lockOwned = false;
-      g_leaseLost = true;
-      g_state = EA_PROTECTION_FAULT;
-      g_stateReason = "instance lease lost";
-      Alert("HOKKY V5: instance lease lost. Standing down.");
-      return;
-     }
-   GlobalVariableSet(g_beatGV, (double)TimeLocal());
-  }
-
-//+------------------------------------------------------------------+
-//|                                                                  |
-//+------------------------------------------------------------------+
-void ReleaseInstanceLease()
-  {
-   if(!g_lockOwned)
-      return;
-   if((int)GlobalVariableGet(g_ownerGV) == g_ownerToken)
-     {
-      GlobalVariableSet(g_beatGV, 0.0);
-      GlobalVariableSet(g_ownerGV, 0.0);
-      GlobalVariablesFlush();
-     }
-   g_lockOwned = false;
-  }
-
-//+------------------------------------------------------------------+
-//| PERSISTENT STATE                                                  |
-//+------------------------------------------------------------------+
-void LoadPersistentState()
-  {
-   if(GlobalVariableCheck(g_prefix + "SCHEMA"))
-     {
-      double oldSchema = GlobalVariableGet(g_prefix + "SCHEMA");
-      if(oldSchema > 0.0 && oldSchema < HOKKY_STATE_SCHEMA)
-        {
-         Print("HOKKY V5: schema ", DoubleToString(oldSchema, 1), " -> ",
-               DoubleToString(HOKKY_STATE_SCHEMA, 1), " (purging risk state)");
-         PurgeRiskState();
-        }
-     }
-   EnsureGV("SCHEMA", HOKKY_STATE_SCHEMA);
-   EnsureGV("NEXTLOT", InpLots);
-   EnsureGV("BID", 0.0);
-   EnsureGV("BSTART", 0.0);
-   EnsureGV("BACTIVE", 0.0);
-   EnsureGV("SSTART", (double)TimeCurrent());
-   EnsureGV("SBASE", AccountBalance());
-   EnsureGV("SPEAK", 0.0);
-   EnsureGV("LASTCMD", 0.0);
-   g_nextRecoveryLot   = GlobalVariableGet(g_prefix + "NEXTLOT");
-   if(g_nextRecoveryLot <= 0.0)
-      g_nextRecoveryLot = InpLots;
-   g_basketId          = (int)GlobalVariableGet(g_prefix + "BID");
-   g_basketStart       = (datetime)GlobalVariableGet(g_prefix + "BSTART");
-   g_basketActive      = (GlobalVariableGet(g_prefix + "BACTIVE") > 0.5);
-   g_sessionStart      = (datetime)GlobalVariableGet(g_prefix + "SSTART");
-   g_sessionBaseBalance= GlobalVariableGet(g_prefix + "SBASE");
-   g_sessionPeakNet    = GlobalVariableGet(g_prefix + "SPEAK");
-   if(g_sessionStart <= 0)
-      g_sessionStart = TimeCurrent();
-   if(g_sessionBaseBalance <= 0.0)
-      g_sessionBaseBalance = AccountBalance();
-  }
-
-//+------------------------------------------------------------------+
-//|                                                                  |
-//+------------------------------------------------------------------+
-void EnsureGV(string key, double value)
-  {
-   if(!GlobalVariableCheck(g_prefix + key))
-      GlobalVariableSet(g_prefix + key, value);
-  }
-
-//+------------------------------------------------------------------+
-//|                                                                  |
-//+------------------------------------------------------------------+
-void PurgeRiskState()
-  {
-   string keys[12] = {"NEXTLOT","EQSTOP","EQTIME","BID","BSTART","BACTIVE",
-                      "SSTART","SBASE","SPEAK","LASTCMD","SCHEMA","EQWHY"
-                     };
-   for(int i = 0; i < ArraySize(keys); i++)
-      GlobalVariableDel(g_prefix + keys[i]);
-   GlobalVariablesFlush();
-  }
-
-//+------------------------------------------------------------------+
-//|                                                                  |
-//+------------------------------------------------------------------+
-bool ApplyStateCommand()
-  {
-   if(InpStateCommand == STATE_KEEP || InpStateCommandId <= 0)
-      return(true);
-   if((int)GlobalVariableGet(g_prefix + "LASTCMD") == InpStateCommandId)
-      return(true);
-   if(g_buyCount + g_sellCount > 0)
-     {
-      Print("State command refused while managed orders are open.");
-      return(false);
-     }
-   if(InpStateCommand == STATE_RESET_DD_LATCH || InpStateCommand == STATE_RESET_ALL_RISK)
-     {
-      GlobalVariableDel(g_prefix + "EQSTOP");
-      GlobalVariableDel(g_prefix + "EQTIME");
-      GlobalVariableDel(g_prefix + "EQWHY");
-     }
-   if(InpStateCommand == STATE_RESET_RECOVERY || InpStateCommand == STATE_RESET_ALL_RISK)
-      GlobalVariableSet(g_prefix + "NEXTLOT", InpLots);
-   if(InpStateCommand == STATE_RESET_SESSION || InpStateCommand == STATE_RESET_ALL_RISK)
-      ResetSessionState();
-   GlobalVariableSet(g_prefix + "LASTCMD", (double)InpStateCommandId);
-   GlobalVariablesFlush();
-   LoadPersistentState();
-   return(true);
-  }
-
-//+------------------------------------------------------------------+
-//|                                                                  |
-//+------------------------------------------------------------------+
-void ResetSessionState()
-  {
-   g_sessionStart = TimeCurrent();
-   g_sessionBaseBalance = AccountBalance();
-   g_sessionRealized = 0.0;
-   g_sessionPeakNet = 0.0;
-   g_initialTrades = 0;
-   GlobalVariableSet(g_prefix + "SSTART", (double)g_sessionStart);
-   GlobalVariableSet(g_prefix + "SBASE", g_sessionBaseBalance);
-   GlobalVariableSet(g_prefix + "SPEAK", 0.0);
-   InvalidateHistoryCache();
-  }
-
-//+------------------------------------------------------------------+
-//|                                                                  |
-//+------------------------------------------------------------------+
-bool IsEquityStopLatched()
-  {
-   return(GlobalVariableCheck(g_prefix + "EQSTOP") && GlobalVariableGet(g_prefix + "EQSTOP") > 0.5);
-  }
-
-//+------------------------------------------------------------------+
-//|                                                                  |
-//+------------------------------------------------------------------+
-void LatchEquityStop(string reason)
-  {
-   GlobalVariableSet(g_prefix + "EQSTOP", 1.0);
-   GlobalVariableSet(g_prefix + "EQTIME", (double)TimeCurrent());
-   GlobalVariableSet(g_prefix + "EQWHY", (double)PositiveHash(reason));
-   GlobalVariablesFlush();
-   g_state = EA_DD_LATCHED;
-   g_stateReason = reason;
-   Alert("HOKKY V5 RISK STOP latched: ", reason);
-  }
-
-//+------------------------------------------------------------------+
-//|                                                                  |
-//+------------------------------------------------------------------+
-void CheckLatchRelease()
-  {
-   if(!IsEquityStopLatched())
-      return;
-   if(InpDDResetMode == EQRESET_COOLDOWN && InpDDCooldownMin > 0)
-     {
-      if(TimeCurrent() - (datetime)GlobalVariableGet(g_prefix + "EQTIME") >= InpDDCooldownMin * 60)
-        {
-         GlobalVariableDel(g_prefix + "EQSTOP");
-         GlobalVariableDel(g_prefix + "EQTIME");
-         GlobalVariableDel(g_prefix + "EQWHY");
-         ResetSessionState();
-         GlobalVariablesFlush();
-         g_state = g_atrValid ? EA_RUNNING : EA_WAIT_ATR;
-         g_stateReason = "risk cooldown released";
-        }
-     }
-  }
-
-//+------------------------------------------------------------------+
-//| ATR SERVICE                                                       |
-//+------------------------------------------------------------------+
-bool UpdateATR(bool force)
-  {
-   datetime bar = iTime(Symbol(), Period(), 0);
-   if(!force && bar == g_atrChartBarTime)
-      return(false);
-   g_atrChartBarTime = bar;
-   double value = iATR(Symbol(), Period(), InpATRPeriod, 1);
-   datetime src  = iTime(Symbol(), Period(), 1);
-   if(value > Point * 0.5 && src > 0)
-     {
-      bool changed = (src != g_atrSourceTime);
-      g_atr = value;
-      g_atrSourceTime = src;
-      g_atrValid = true;
-      if(changed)
-        {
-         g_protectionDirty = true;
-         g_nextRepairTime = 0;
-        }
-      return(changed);
-     }
-   g_atrValid = false;
-   return(false);
-  }
-
-//+------------------------------------------------------------------+
-//|                                                                  |
-//+------------------------------------------------------------------+
-double ATRDistance(double multiplier)
-  {
-   return(!g_atrValid || multiplier <= 0.0 ? 0.0 : multiplier * g_atr);
-  }
-
-//+------------------------------------------------------------------+
-//| CACHE                                                             |
-//+------------------------------------------------------------------+
-void RefreshCache()
-  {
-   g_buyCount = 0;
-   g_sellCount = 0;
-   g_buyLots = 0.0;
-   g_sellLots = 0.0;
-   g_buyAvg = 0.0;
-   g_sellAvg = 0.0;
-   g_buyPL = 0.0;
-   g_sellPL = 0.0;
-   g_ownFloatingPL = 0.0;
-   ArrayResize(g_buyOrders, 0);
-   ArrayResize(g_sellOrders, 0);
-   double buyPV = 0.0, sellPV = 0.0;
-   g_buyNewestTime = 0;
-   g_sellNewestTime = 0;
-   g_buyNewestTicket = 0;
-   g_sellNewestTicket = 0;
-   g_buyNewestLevel = -1;
-   g_sellNewestLevel = -1;
-
-   for(int i = 0; i < OrdersTotal(); i++)
-     {
-      if(!OrderSelect(i, SELECT_BY_POS, MODE_TRADES))
-         continue;
-      if(OrderSymbol() != Symbol() || OrderMagicNumber() != g_magic)
-         continue;
-      int type = OrderType();
-      if(type != OP_BUY && type != OP_SELL)
-         continue;
-
-      COrderData rec;
-      rec.ticket = OrderTicket();
-      rec.type = type;
-      rec.openTime = OrderOpenTime();
-      rec.openPrice = OrderOpenPrice();
-      rec.lots = OrderLots();
-      rec.currentSL = OrderStopLoss();
-      rec.currentTP = OrderTakeProfit();
-      rec.level = ParseLevelFromComment(OrderComment());
-
-      double net = OrderProfit() + OrderSwap() + OrderCommission();
-      g_ownFloatingPL += net;
-
-      if(type == OP_BUY)
-        {
-         int n = ArraySize(g_buyOrders);
-         ArrayResize(g_buyOrders, n + 1);
-         g_buyOrders[n] = rec;
-         g_buyCount++;
-         g_buyLots += rec.lots;
-         g_buyPL += net;
-         buyPV += rec.openPrice * rec.lots;
-         if(IsNewer(rec.openTime, rec.ticket, g_buyNewestTime, g_buyNewestTicket))
-           {
-            g_buyNewestTime = rec.openTime;
-            g_buyNewestTicket = rec.ticket;
-            g_buyNewestPrice = rec.openPrice;
-            g_buyNewestLevel = rec.level;
-           }
-        }
-      else
-        {
-         int n = ArraySize(g_sellOrders);
-         ArrayResize(g_sellOrders, n + 1);
-         g_sellOrders[n] = rec;
-         g_sellCount++;
-         g_sellLots += rec.lots;
-         g_sellPL += net;
-         sellPV += rec.openPrice * rec.lots;
-         if(IsNewer(rec.openTime, rec.ticket, g_sellNewestTime, g_sellNewestTicket))
-           {
-            g_sellNewestTime = rec.openTime;
-            g_sellNewestTicket = rec.ticket;
-            g_sellNewestPrice = rec.openPrice;
-            g_sellNewestLevel = rec.level;
-           }
-        }
-     }
-   if(g_buyLots > 0.0)
-      g_buyAvg  = NormalizeDouble(buyPV / g_buyLots, Digits);
-   if(g_sellLots > 0.0)
-      g_sellAvg = NormalizeDouble(sellPV / g_sellLots, Digits);
-  }
-
-//+------------------------------------------------------------------+
-//|                                                                  |
-//+------------------------------------------------------------------+
-bool IsNewer(datetime candidateTime, int candidateTicket, datetime savedTime, int savedTicket)
-  {
-   if(candidateTime > savedTime)
-      return(true);
-   if(candidateTime == savedTime && candidateTicket > savedTicket)
-      return(true);
-   return(false);
-  }
-
-// Parse "|B<id>|L<n>" from order comment. Returns -1 if not found.
-int ParseLevelFromComment(string comment)
-  {
-   int pos = StringFind(comment, "|L");
-   if(pos < 0)
-      return(-1);
-   return((int)StringToInteger(StringSubstr(comment, pos + 2)));
-  }
-
-//+------------------------------------------------------------------+
-//| BASKET / RECOVERY STATE                                           |
-//+------------------------------------------------------------------+
-void RestoreOrCreateBasketState()
-  {
-   int total = g_buyCount + g_sellCount;
-   g_previousOpenCount = total;
-   if(total > 0 && !g_basketActive)
-     {
-      datetime earliest = 0;
-      for(int i = 0; i < g_buyCount; i++)
-         if(earliest == 0 || g_buyOrders[i].openTime < earliest)
-            earliest = g_buyOrders[i].openTime;
-      for(int j = 0; j < g_sellCount; j++)
-         if(earliest == 0 || g_sellOrders[j].openTime < earliest)
-            earliest = g_sellOrders[j].openTime;
-      g_basketId++;
-      g_basketStart = earliest;
-      g_basketActive = true;
-      SaveBasketState();
-     }
-  }
-
-//+------------------------------------------------------------------+
-//|                                                                  |
-//+------------------------------------------------------------------+
-void StartNewBasket()
-  {
-   g_basketId++;
-   g_basketStart = TimeCurrent();
-   g_basketActive = true;
-   g_basketRealized = 0.0;
-   SaveBasketState();
-  }
-
-//+------------------------------------------------------------------+
-//|                                                                  |
-//+------------------------------------------------------------------+
-void SaveBasketState()
-  {
-   GlobalVariableSet(g_prefix + "BID", (double)g_basketId);
-   GlobalVariableSet(g_prefix + "BSTART", (double)g_basketStart);
-   GlobalVariableSet(g_prefix + "BACTIVE", g_basketActive ? 1.0 : 0.0);
-   GlobalVariablesFlush();
-  }
-
-//+------------------------------------------------------------------+
-//|                                                                  |
-//+------------------------------------------------------------------+
-void InvalidateHistoryCache()
-  {
-   g_lastHistoryProcessed = 0;
-   g_lastHistoryTotal = -1;
-   g_lastHistoryScan = 0;
-   g_sessionRealized = 0.0;
-   g_basketRealized = 0.0;
-  }
-
-//+------------------------------------------------------------------+
-//|                                                                  |
-//+------------------------------------------------------------------+
-void UpdateHistoryState(bool force)
-  {
-   int total = OrdersHistoryTotal();
-   if(!force && total == g_lastHistoryTotal && TimeCurrent() - g_lastHistoryScan < 30)
-      return;
-   if(total < g_lastHistoryProcessed)
-     {
-      g_lastHistoryProcessed = 0;
-      g_sessionRealized = 0.0;
-      g_basketRealized = 0.0;
-     }
-   for(int i = g_lastHistoryProcessed; i < total; i++)
-     {
-      if(!OrderSelect(i, SELECT_BY_POS, MODE_HISTORY))
-         continue;
-      if(OrderSymbol() != Symbol() || OrderMagicNumber() != g_magic)
-         continue;
-      if((OrderType() != OP_BUY && OrderType() != OP_SELL) || OrderCloseTime() <= 0)
-         continue;
-      double net = OrderProfit() + OrderSwap() + OrderCommission();
-      if(OrderCloseTime() >= g_sessionStart)
-         g_sessionRealized += net;
-      if(g_basketActive && OrderOpenTime() >= g_basketStart)
-         g_basketRealized += net;
-     }
-   g_lastHistoryProcessed = total;
-   g_lastHistoryTotal = total;
-   g_lastHistoryScan = TimeCurrent();
-
-   double sessionNet = g_sessionRealized + g_ownFloatingPL;
-   if(sessionNet > g_sessionPeakNet)
-     {
-      g_sessionPeakNet = sessionNet;
-      GlobalVariableSet(g_prefix + "SPEAK", g_sessionPeakNet);
-     }
-   double denom = MathMax(g_sessionBaseBalance + g_sessionPeakNet, 1.0);
-   g_sessionDDPct = MathMax(0.0, (g_sessionPeakNet - sessionNet) / denom * 100.0);
-  }
-
-//+------------------------------------------------------------------+
-//|                                                                  |
-//+------------------------------------------------------------------+
-void FinalizeBasket()
-  {
-   if(!g_basketActive)
-      return;
-   UpdateHistoryState(true);
-   if(InpDbLots == LOT_RECOVERY)
-     {
-      if(g_basketRealized < 0.0)
-         g_nextRecoveryLot = NormalizeLotDown(MathMax(InpLots, g_nextRecoveryLot) * InpMultiplier);
-      else
-         g_nextRecoveryLot = NormalizeLotDown(InpLots);
-      if(InpMaxRecoveryLot > 0.0 && g_nextRecoveryLot > InpMaxRecoveryLot)
-         g_nextRecoveryLot = NormalizeLotDown(InpMaxRecoveryLot);
-      if(InpMaxLotPerOrder > 0.0 && g_nextRecoveryLot > InpMaxLotPerOrder)
-         g_nextRecoveryLot = NormalizeLotDown(InpMaxLotPerOrder);
-      GlobalVariableSet(g_prefix + "NEXTLOT", g_nextRecoveryLot);
-     }
-   double realized = g_basketRealized;
-   g_basketActive = false;
-   g_basketStart = 0;
-   g_basketRealized = 0.0;
-   SaveBasketState();
-   InvalidateHistoryCache();
-   LogTrade("BASKET-END", 0, 0.0, 0.0, 0.0, 0.0,
-            "basket #" + IntegerToString(g_basketId) + " realized=" + DoubleToString(realized, 2));
-  }
-
-//+------------------------------------------------------------------+
-//| TRADING ENGINE                                                    |
-//+------------------------------------------------------------------+
-void ProcessTrading()
-  {
-   if(!g_atrValid || !IsTradeContextUsable() || (!InpAllowNewBaskets && !InpAllowAddons))
-      return;
-   if(g_initialTrades >= InpLoop)
-      return;
-   if(!IsWithinTradingHours() || (InpMaxSpreadPoints > 0.0 && CurrentSpreadPoints() > InpMaxSpreadPoints))
-      return;
-
-   int own = g_buyCount + g_sellCount;
-   if(own == 0)
-     {
-      if(InpAllowNewBaskets)
-         OpenInitialTrade();
-      return;
-     }
-   if(own >= InpMaxLevel || !InpAllowAddons)
-      return;
-
-   if(InpHedgeMode)
-      ProcessHedgeGrid();
-   else
-      ProcessClassicGrid();
-  }
-
-//+------------------------------------------------------------------+
-//| CLASSIC GRID (same-direction martingale)                          |
-//+------------------------------------------------------------------+
-void ProcessClassicGrid()
-  {
-   if(g_buyCount > 0 && g_sellCount > 0)
-      return; // classic mode: one direction only
-   double distance = ATRDistance(InpDistance);
-   if(distance <= 0.0)
-      return;
-
-   if(g_buyCount > 0 && g_buyNewestPrice > 0.0 && (g_buyNewestPrice - Ask) >= distance)
-     {
-      if(!InpUseTrendFilter || !InpTrendFilterAddons || IsTrendAligned(OP_BUY))
-         OpenAddonTrade(OP_BUY);
-     }
-   if(g_sellCount > 0 && g_sellNewestPrice > 0.0 && (Bid - g_sellNewestPrice) >= distance)
-     {
-      if(!InpUseTrendFilter || !InpTrendFilterAddons || IsTrendAligned(OP_SELL))
-         OpenAddonTrade(OP_SELL);
-     }
-  }
-
-//+------------------------------------------------------------------+
-//| HEDGE GRID (alternating direction pendulum)                       |
-//|                                                                  |
-//| Rule:                                                             |
-//|   - Look at the NEWEST order overall.                             |
-//|   - If price moved against it by >= Distance ATR, open the        |
-//|     OPPOSITE direction.                                           |
-//|   - This naturally alternates BUY/SELL as the market oscillates.  |
-//|   - Both directions accumulate if both sides are stressed.        |
-//+------------------------------------------------------------------+
-void ProcessHedgeGrid()
-  {
-   double distance = ATRDistance(InpDistance);
-   if(distance <= 0.0)
-      return;
-
-// Determine the newest order across both sides
-   datetime newestTime = 0;
-   int      newestType = -1;
-   double   newestPrice = 0.0;
-   if(IsNewer(g_buyNewestTime, g_buyNewestTicket, g_sellNewestTime, g_sellNewestTicket))
-     {
-      newestTime = g_buyNewestTime;
-      newestType = OP_BUY;
-      newestPrice = g_buyNewestPrice;
-     }
-   else
-      if(g_sellNewestTicket > 0)
-        {
-         newestTime = g_sellNewestTime;
-         newestType = OP_SELL;
-         newestPrice = g_sellNewestPrice;
-        }
-      else
-         if(g_buyNewestTicket > 0)
-           {
-            newestTime = g_buyNewestTime;
-            newestType = OP_BUY;
-            newestPrice = g_buyNewestPrice;
-           }
-
-   if(newestType < 0 || newestPrice <= 0.0)
-      return;
-
-// Check if price moved against the newest order by Distance
-   if(newestType == OP_BUY)
-     {
-      if((newestPrice - Ask) >= distance && InpAllowBothDirections)
-        {
-         if(!InpUseTrendFilter || !InpTrendFilterAddons || IsTrendAligned(OP_SELL))
-            OpenAddonTrade(OP_SELL);
-        }
-     }
-   else // OP_SELL
-     {
-      if((Bid - newestPrice) >= distance && InpAllowBothDirections)
-        {
-         if(!InpUseTrendFilter || !InpTrendFilterAddons || IsTrendAligned(OP_BUY))
-            OpenAddonTrade(OP_BUY);
-        }
-     }
-  }
-
-//+------------------------------------------------------------------+
-//| Initial trade (fade)                                              |
-//+------------------------------------------------------------------+
-void OpenInitialTrade()
-  {
-   double close2 = iClose(Symbol(), Period(), 2), close1 = iClose(Symbol(), Period(), 1);
-   if(close2 <= 0.0 || close1 <= 0.0 || MathAbs(close2 - close1) < Point * 0.5)
-      return;
-   int cmd = (close2 > close1) ? OP_SELL : OP_BUY; // fade
-   if(InpUseTrendFilter && !IsTrendAligned(cmd))
-      return;
-
-   StartNewBasket();
-   double lot = CalculateLotSize(0);
-   int ticket = SafeOrderSend(cmd, lot, BuildOrderComment(0));
-   if(ticket > 0)
-     {
-      g_initialTrades++;
-      RefreshCache();
-      g_previousOpenCount = g_buyCount + g_sellCount;
-      g_protectionDirty = true;
-     }
-   else
-     {
-      if(g_buyCount + g_sellCount == 0)
-        {
-         g_basketActive = false;
-         g_basketStart = 0;
-         SaveBasketState();
-        }
-     }
-  }
-
-//+------------------------------------------------------------------+
-//| Addon trade (hedge or classic)                                    |
-//+------------------------------------------------------------------+
-void OpenAddonTrade(int cmd)
-  {
-   int level = g_buyCount + g_sellCount;
-   double lot = CalculateLotSize(level);
-
-   if(InpHaltAddonsWhenCapped && level > 0)
-     {
-      double capLimit = 0.0;
-      if(InpMaxLotPerOrder > 0.0)
-         capLimit = InpMaxLotPerOrder;
-      if(InpMaxRecoveryLot > 0.0 && (capLimit <= 0.0 || InpMaxRecoveryLot < capLimit))
-         capLimit = InpMaxRecoveryLot;
-      double rawLot = CalculateRawLot(level);
-      bool capClamped = (capLimit > 0.0 && rawLot >= capLimit - LOT_EPSILON);
-      if(capClamped)
-        {
-         double prevLot = CalculateLotSize(level - 1);
-         if(lot <= prevLot + LOT_EPSILON)
-           {
-            WarnThrottled("addon halted: lot escalation capped at " + DoubleToString(lot, 2));
-            return;
-           }
-        }
-     }
-
-   int ticket = SafeOrderSend(cmd, lot, BuildOrderComment(level));
-   if(ticket > 0)
-     {
-      RefreshCache();
-      g_previousOpenCount = g_buyCount + g_sellCount;
-      g_protectionDirty = true;
-     }
-  }
-
-//+------------------------------------------------------------------+
-//| EXPOSURE / LOT SIZING                                             |
-//+------------------------------------------------------------------+
-bool ExposureAllows(double lot, int cmd)
-  {
-   if(lot <= 0.0)
-      return(false);
-   if(InpMaxTotalLots > 0.0 && g_buyLots + g_sellLots + lot > InpMaxTotalLots + LOT_EPSILON)
-      return(false);
-   if(cmd != OP_BUY && cmd != OP_SELL)
-      cmd = (g_sellCount > 0) ? OP_SELL : OP_BUY;
-   if(AccountFreeMarginCheck(Symbol(), cmd, lot) <= 0.0)
-      return(false);
-   return(true);
-  }
-
-//+------------------------------------------------------------------+
-//|                                                                  |
-//+------------------------------------------------------------------+
-double CalculateRawLot(int orderIndex)
-  {
-   if(InpDbLots == LOT_MULTIPLIER)
-      return(InpLots * MathPow(InpMultiplier, orderIndex));
-   if(InpDbLots == LOT_RECOVERY)
-     {
-      double base = (g_nextRecoveryLot > 0.0) ? g_nextRecoveryLot : InpLots;
-      return(base * MathPow(InpMultiplier, orderIndex));
-     }
-   return(InpLots);
-  }
-
-//+------------------------------------------------------------------+
-//|                                                                  |
-//+------------------------------------------------------------------+
-double CalculateLotSize(int orderIndex)
-  {
-   double lot = CalculateRawLot(orderIndex);
-   lot = NormalizeLotDown(lot);
-   if(InpMaxLotPerOrder > 0.0 && lot > InpMaxLotPerOrder)
-      lot = NormalizeLotDown(InpMaxLotPerOrder);
-   if(InpMaxRecoveryLot > 0.0 && lot > InpMaxRecoveryLot)
-      lot = NormalizeLotDown(InpMaxRecoveryLot);
-   return(lot);
-  }
-
-//+------------------------------------------------------------------+
-//|                                                                  |
-//+------------------------------------------------------------------+
-string BuildOrderComment(int level)
-  {
-   return(InpEA_Comment + "|B" + IntegerToString(g_basketId) + "|L" + IntegerToString(level));
-  }
-
-//+------------------------------------------------------------------+
-//| LOGICAL EXITS (basket TP/SL, indiv TP/SL, trailing)               |
-//+------------------------------------------------------------------+
-bool ManageLogicalExits()
-  {
-   if(g_buyCount == 0 && g_sellCount == 0)
-      return(false);
-
-// Basket TP/SL - per direction
-   double basketTP = ATRDistance(InpTP), basketSL = ATRDistance(InpBasketSL_ATR);
-   if(g_buyCount > 0)
-     {
-      if(InpUseBasketTP && basketTP > 0.0 && Bid >= g_buyAvg + basketTP)
-        { TriggerCloseSide(OP_BUY, "buy basket ATR TP"); return(true); }
-      if(InpUseBasketSL && basketSL > 0.0 && Bid <= g_buyAvg - basketSL)
-        { TriggerCloseSide(OP_BUY, "buy basket ATR SL"); return(true); }
-     }
-   if(g_sellCount > 0)
-     {
-      if(InpUseBasketTP && basketTP > 0.0 && Ask <= g_sellAvg - basketTP)
-        { TriggerCloseSide(OP_SELL, "sell basket ATR TP"); return(true); }
-      if(InpUseBasketSL && basketSL > 0.0 && Ask >= g_sellAvg + basketSL)
-        { TriggerCloseSide(OP_SELL, "sell basket ATR SL"); return(true); }
-     }
-
-   bool acted = false;
-   double softSL = ATRDistance(InpSL), indivTP = ATRDistance(InpIndivTP), hardSL = ATRDistance(InpHardSL_ATR);
-
-// Individual soft/hard SL and individual TP
-   for(int i = 0; i < g_buyCount; i++)
-     {
-      bool exitSoft  = (softSL > 0.0  && Bid <= (g_buyOrders[i].openPrice - softSL));
-      bool exitIndiv = (indivTP > 0.0 && Bid >= (g_buyOrders[i].openPrice + indivTP));
-      bool exitHard  = (hardSL > 0.0  && Bid <= (g_buyOrders[i].openPrice - hardSL));
-      if((exitSoft || exitIndiv || exitHard) && SafeOrderClose(g_buyOrders[i].ticket, g_buyOrders[i].lots))
-         acted = true;
-     }
-   for(int j = 0; j < g_sellCount; j++)
-     {
-      bool exitSoft  = (softSL > 0.0  && Ask >= (g_sellOrders[j].openPrice + softSL));
-      bool exitIndiv = (indivTP > 0.0 && Ask <= (g_sellOrders[j].openPrice - indivTP));
-      bool exitHard  = (hardSL > 0.0  && Ask >= (g_sellOrders[j].openPrice + hardSL));
-      if((exitSoft || exitIndiv || exitHard) && SafeOrderClose(g_sellOrders[j].ticket, g_sellOrders[j].lots))
-         acted = true;
-     }
-
-// Trailing stops
-   if(InpUseTrailingStop)
-      ApplyTrailingStops();
-
-   return(acted);
-  }
-
-//+------------------------------------------------------------------+
-//| TRAILING STOP SERVICE                                             |
-//|                                                                  |
-//| Per-order trailing based on ATR. Only updates SL when:            |
-//|   - order is in profit >= TrailStartATR * ATR                     |
-//|   - new SL is better (higher for BUY, lower for SELL)             |
-//|   - improvement >= TrailStepPoints                                |
-//+------------------------------------------------------------------+
-void ApplyTrailingStops()
-  {
-   if(!g_atrValid)
-      return;
-   double startDist = ATRDistance(InpTrailStartATR);
-   double trailDist = ATRDistance(InpTrailDistanceATR);
-   double stepPrice = InpTrailStepPoints * Point;
-   if(startDist <= 0.0 || trailDist <= 0.0)
-      return;
-
-   for(int i = 0; i < g_buyCount; i++)
-      TrailOneBuy(g_buyOrders[i], startDist, trailDist, stepPrice);
-   for(int j = 0; j < g_sellCount; j++)
-      TrailOneSell(g_sellOrders[j], startDist, trailDist, stepPrice);
-  }
-
-//+------------------------------------------------------------------+
-//|                                                                  |
-//+------------------------------------------------------------------+
-void TrailOneBuy(const COrderData &ord, double startDist, double trailDist, double stepPrice)
-  {
-   double profit = Bid - ord.openPrice;
-   if(profit < startDist)
-      return;
-   double newSL = NormalizePrice(Bid - trailDist);
-   if(newSL <= 0.0 || newSL <= ord.openPrice)
-      return; // never trail below entry (locks loss)
-   if(newSL - ord.currentSL < stepPrice)
-      return;
-   if(SafeOrderModify(ord.ticket, newSL, ord.currentTP))
-      LogTrade("TRAIL", ord.ticket, ord.lots, Bid, newSL, ord.currentTP, "buy trail");
-  }
-
-//+------------------------------------------------------------------+
-//|                                                                  |
-//+------------------------------------------------------------------+
-void TrailOneSell(const COrderData &ord, double startDist, double trailDist, double stepPrice)
-  {
-   double profit = ord.openPrice - Ask;
-   if(profit < startDist)
-      return;
-   double newSL = NormalizePrice(Ask + trailDist);
-   if(newSL <= 0.0 || newSL >= ord.openPrice)
-      return; // never trail above entry (would lock a loss for SELL)
-// First placement: no existing SL -> set it. Otherwise only move SL down
-// (lower price is better for SELL) and require at least stepPrice improvement.
-// This mirrors TrailOneBuy; the previous double-tested gate was a dead branch.
-   if(ord.currentSL > 0.0 && (ord.currentSL - newSL) < stepPrice)
-      return;
-   if(SafeOrderModify(ord.ticket, newSL, ord.currentTP))
-      LogTrade("TRAIL", ord.ticket, ord.lots, Ask, newSL, ord.currentTP, "sell trail");
-  }
-
-//+------------------------------------------------------------------+
-//| HEDGE OFFSET (DD REDUCTION)                                       |
-//|                                                                  |
-//| When one side is deeply losing and the other side is in profit,   |
-//| close the profitable side. This:                                  |
-//|   - locks in the winning side's profit                            |
-//|   - reduces net exposure (one leg removed)                        |
-//|   - lowers margin usage and DD                                   |
-//| The remaining losing side is left to recover (its basket TP/SL    |
-//| still applies).                                                   |
-//+------------------------------------------------------------------+
-void ApplyHedgeOffset()
-  {
-   if(!InpUseHedgeOffset)
-      return;
-   if(g_buyCount == 0 || g_sellCount == 0)
-      return;
-   if(TimeCurrent() - g_lastHedgeOffset < InpHedgeOffsetCooldown)
-      return;
-   if(InpHedgeOffsetMinProfit <= 0.0 || InpHedgeOffsetMaxLoss <= 0.0)
-      return;
-
-   bool buyLosing  = (g_buyPL  <= -InpHedgeOffsetMaxLoss);
-   bool sellLosing = (g_sellPL <= -InpHedgeOffsetMaxLoss);
-   bool buyWinning = (g_buyPL  >=  InpHedgeOffsetMinProfit);
-   bool sellWinning= (g_sellPL >=  InpHedgeOffsetMinProfit);
-
-// Case 1: BUY losing, SELL winning -> close SELL side
-   if(buyLosing && sellWinning)
-     {
-      g_lastHedgeOffset = TimeCurrent();
-      LogTrade("HEDGE-OFFSET", 0, 0.0, 0.0, 0.0, 0.0,
-               "close SELL (profit=" + DoubleToString(g_sellPL, 2) + ") to offset BUY loss=" + DoubleToString(g_buyPL, 2));
-      TriggerCloseSide(OP_SELL, "hedge offset: harvest winning SELL");
-      return;
-     }
-// Case 2: SELL losing, BUY winning -> close BUY side
-   if(sellLosing && buyWinning)
-     {
-      g_lastHedgeOffset = TimeCurrent();
-      LogTrade("HEDGE-OFFSET", 0, 0.0, 0.0, 0.0, 0.0,
-               "close BUY (profit=" + DoubleToString(g_buyPL, 2) + ") to offset SELL loss=" + DoubleToString(g_sellPL, 2));
-      TriggerCloseSide(OP_BUY, "hedge offset: harvest winning BUY");
-      return;
-     }
-  }
-
-//+------------------------------------------------------------------+
-//| Non-blocking trigger: set side-close pending state                 |
-//+------------------------------------------------------------------+
-int g_closeSidePending = -1; // OP_BUY / OP_SELL / -1
-
-//+------------------------------------------------------------------+
-//|                                                                  |
-//+------------------------------------------------------------------+
-void TriggerCloseSide(int cmd, string reason)
-  {
-   g_closeSidePending = cmd;
-   g_state = EA_CLOSE_ALL_PENDING;
-   g_stateReason = reason;
-   LogTrade("SIDE-EXIT", 0, 0.0, 0.0, 0.0, 0.0, reason);
-  }
-
-//+------------------------------------------------------------------+
-//|                                                                  |
-//+------------------------------------------------------------------+
-void TriggerCloseAll(string reason)
-  {
-   g_closeSidePending = -1;
-   g_state = EA_CLOSE_ALL_PENDING;
-   g_stateReason = reason;
-   LogTrade("BASKET-EXIT", 0, 0.0, 0.0, 0.0, 0.0, reason);
-  }
-
-//+------------------------------------------------------------------+
-//| BROKER PROTECTION RECONCILIATION                                  |
-//+------------------------------------------------------------------+
-void ReconcileBrokerProtection()
-  {
-   if(!g_atrValid || !IsTradeContextUsable())
-     {
-      g_nextRepairTime = TimeCurrent() + PROTECTION_REPAIR_BAD;
-      return;
-     }
-   RefreshRates();
-   bool allGood = true;
-   for(int i = 0; i < g_buyCount; i++)
-     {
-      if(!ReconcileOne(g_buyOrders[i]))
-         allGood = false;
-      if(g_state == EA_CLOSE_ALL_PENDING)
-         return;
-     }
-   for(int j = 0; j < g_sellCount; j++)
-     {
-      if(!ReconcileOne(g_sellOrders[j]))
-         allGood = false;
-      if(g_state == EA_CLOSE_ALL_PENDING)
-         return;
-     }
-   g_protectionDirty = !allGood;
-   g_nextRepairTime = allGood ? TimeCurrent() + PROTECTION_REPAIR_OK
-                      : TimeCurrent() + PROTECTION_REPAIR_BAD;
-  }
-
-//+------------------------------------------------------------------+
-//|                                                                  |
-//+------------------------------------------------------------------+
-bool ReconcileOne(const COrderData &ord)
-  {
-   double sl = 0.0, tp = 0.0;
-   if(InpHardSL_ATR > 0.0)
-      sl = (ord.type == OP_BUY) ? (ord.openPrice - ATRDistance(InpHardSL_ATR))
-           : (ord.openPrice + ATRDistance(InpHardSL_ATR));
-   if(InpIndivTP > 0.0)
-      tp = (ord.type == OP_BUY) ? (ord.openPrice + ATRDistance(InpIndivTP))
-           : (ord.openPrice - ATRDistance(InpIndivTP));
-
-// If trailing already set a better SL, do not weaken it
-   if(ord.currentSL > 0.0)
-     {
-      if(ord.type == OP_BUY && sl > 0.0 && ord.currentSL > sl)
-         sl = ord.currentSL;
-      if(ord.type == OP_SELL && sl > 0.0 && ord.currentSL < sl)
-         sl = ord.currentSL;
-     }
-
-   if(sl > 0.0)
-     {
-      if((ord.type == OP_BUY && Bid <= sl) || (ord.type == OP_SELL && Ask >= sl))
-        {
-         TriggerCloseAll("hard SL breach ticket " + IntegerToString(ord.ticket));
-         return(false);
-        }
-     }
-   ConformStops(ord.type, sl, tp);
-   if(MathAbs(sl - ord.currentSL) < MathMax(InpMinModifyPoints * Point, Point * 0.5) &&
-      MathAbs(tp - ord.currentTP) < MathMax(InpMinModifyPoints * Point, Point * 0.5))
-      return(true);
-   return(SafeOrderModify(ord.ticket, sl, tp));
-  }
-
-//+------------------------------------------------------------------+
-//| RISK STOPS                                                        |
-//+------------------------------------------------------------------+
-bool CheckRiskStops()
-  {
-   if(InpMinEquity > 0.0 && AccountEquity() <= InpMinEquity)
-     {
-      TriggerRiskStop("equity floor", InpCloseAllOnDDStop);
-      return(true);
-     }
-   if(InpMaxBasketLossMoney > 0.0 && (g_buyCount + g_sellCount) > 0 &&
-      g_ownFloatingPL <= -InpMaxBasketLossMoney)
-     {
-      TriggerRiskStop("basket money stop", InpCloseAllOnDDStop);
-      return(true);
-     }
-   if(InpMinMarginLevel > 0.0 && AccountMargin() > 0.0 &&
-      (AccountEquity() / AccountMargin() * 100.0) <= InpMinMarginLevel)
-     {
-      TriggerRiskStop("margin level breach", true);
-      return(true);
-     }
-   UpdateHistoryState(false);
-   if(InpMaxSessionDDPct > 0.0 && g_sessionDDPct >= InpMaxSessionDDPct)
-     {
-      TriggerRiskStop("session DD breach", InpCloseAllOnDDStop);
-      return(true);
-     }
-   if(InpMaxDrawdownPct <= 0.0)
-      return(false);
-   double balance = AccountBalance();
-   if(balance <= 0.0)
-      return(false);
-   double dd = (InpDDMode == DD_EA_FLOATING)
-               ? MathMax(0.0, -g_ownFloatingPL / balance * 100.0)
-               : MathMax(0.0, (balance - AccountEquity()) / balance * 100.0);
-   if(dd >= InpMaxDrawdownPct)
-     {
-      TriggerRiskStop("drawdown breach", InpCloseAllOnDDStop);
-      return(true);
-     }
-   return(false);
-  }
-
-//+------------------------------------------------------------------+
-//|                                                                  |
-//+------------------------------------------------------------------+
-void TriggerRiskStop(string reason, bool closeOrders)
-  {
-   g_stateReason = reason;
-   LogTrade("RISKSTOP", 0, 0.0, 0.0, 0.0, 0.0, reason);
-   if(closeOrders && (g_buyCount + g_sellCount) > 0)
-     {
-      g_latchAfterClose = true;
-      g_closeSidePending = -1;
-      g_state = EA_CLOSE_ALL_PENDING;
-     }
-   else
-      LatchEquityStop(reason);
-  }
-
-//+------------------------------------------------------------------+
-//| SAFE TRADE OPERATIONS                                             |
-//+------------------------------------------------------------------+
-int SafeOrderSend(int cmd, double lot, string comment)
-  {
-   if(!g_atrValid || !IsTradeContextUsable() || lot <= 0.0 || !ExposureAllows(lot, cmd))
-      return(-1);
-   RefreshRates();
-   double entry = (cmd == OP_BUY) ? Ask : Bid, sl = 0.0, tp = 0.0;
-   if(InpHardSL_ATR > 0.0)
-      sl = (cmd == OP_BUY) ? (entry - ATRDistance(InpHardSL_ATR))
-           : (entry + ATRDistance(InpHardSL_ATR));
-   if(InpIndivTP > 0.0)
-      tp = (cmd == OP_BUY) ? (entry + ATRDistance(InpIndivTP))
-           : (entry - ATRDistance(InpIndivTP));
-   ConformStops(cmd, sl, tp);
-
-   int ticket = SendMarketAttempt(cmd, lot, sl, tp, comment);
-   if(ticket > 0)
-     {
-      LogTrade("OPEN", ticket, lot, entry, sl, tp, (cmd == OP_BUY ? "buy" : "sell") + " open");
-      return(ticket);
-     }
-   if(InpRequireBrokerSL || ticket != -2)
-      return(-1);
-
-// Fallback: open naked, then attach
-   ticket = SendMarketAttempt(cmd, lot, 0.0, 0.0, comment);
-   if(ticket <= 0)
-      return(-1);
-   if(SafeOrderModify(ticket, sl, tp))
-     {
-      double op = (OrderSelect(ticket, SELECT_BY_TICKET) ? OrderOpenPrice() : entry);
-      LogTrade("OPEN", ticket, lot, op, sl, tp, "open fallback-modify");
-      return(ticket);
-     }
-   if(OrderSelect(ticket, SELECT_BY_TICKET) && SafeOrderClose(ticket, OrderLots()))
-     {
-      double cp = (OrderType() == OP_BUY) ? Bid : Ask;
-      LogTrade("CLOSE-FAILSAFE", ticket, lot, cp, 0.0, 0.0, "unprotected open reverted");
-      return(-1);
-     }
-   double fSL = sl, fTP = tp;
-   ConformStops(cmd, fSL, fTP);
-   if(fSL > 0.0 && SafeOrderModify(ticket, fSL, fTP))
-     {
-      double op = (OrderSelect(ticket, SELECT_BY_TICKET) ? OrderOpenPrice() : entry);
-      LogTrade("OPEN", ticket, lot, op, fSL, fTP, "open last-resort stop");
-      return(ticket);
-     }
-   g_state = EA_PROTECTION_FAULT;
-   g_stateReason = "unprotected order " + IntegerToString(ticket);
-   Alert("HOKKY V5: unprotected order ", ticket, " - entering protection fault");
-   return(-1);
-  }
-
-//+------------------------------------------------------------------+
-//|                                                                  |
-//+------------------------------------------------------------------+
-int SendMarketAttempt(int cmd, double lot, double sl, double tp, string comment)
-  {
-   for(int attempt = 0; attempt < 3; attempt++)
-     {
-      if(!IsTradeContextUsable())
-         return(-1);
-      RefreshRates();
-      double price = (cmd == OP_BUY) ? Ask : Bid;
-      ResetLastError();
-      int ticket = OrderSend(Symbol(), cmd, lot, price, InpSlippage,
-                             NormalizePrice(sl), NormalizePrice(tp),
-                             comment, g_magic, 0, (cmd == OP_BUY) ? clrBlue : clrRed);
-      if(ticket > 0)
-         return(ticket);
-      int err = GetLastError();
-      if(err == ERR_INVALID_STOPS)
-         return(-2);
-      if(!IsTransientTradeError(err))
-         return(-1);
-      Sleep(50 + attempt * 50);
-     }
-   return(-1);
-  }
-
-//+------------------------------------------------------------------+
-//|                                                                  |
-//+------------------------------------------------------------------+
-bool SafeOrderModify(int ticket, double newSL, double newTP)
-  {
-   for(int attempt = 0; attempt < 3; attempt++)
-     {
-      if(!OrderSelect(ticket, SELECT_BY_TICKET) || OrderCloseTime() > 0 ||
-         OrderSymbol() != Symbol() || OrderMagicNumber() != g_magic ||
-         !IsTradeContextUsable())
-         return(false);
-      int cmd = OrderType();
-      double sl = newSL, tp = newTP;
-      RefreshRates();
-      ConformStops(cmd, sl, tp);
-      if(MathAbs(sl - OrderStopLoss()) < Point * 0.5 && MathAbs(tp - OrderTakeProfit()) < Point * 0.5)
-         return(true);
-      ResetLastError();
-      if(OrderModify(ticket, OrderOpenPrice(), NormalizePrice(sl), NormalizePrice(tp), 0, clrNONE))
-         return(true);
-      int err = GetLastError();
-      if(err == ERR_NO_RESULT)
-         return(true);
-      if(err == ERR_INVALID_STOPS)
-        {
-         double pad = (attempt + 1) * 2.0 * Point;
-         if(cmd == OP_BUY)
-           { if(newSL > 0.0) newSL -= pad; if(newTP > 0.0) newTP += pad; }
-         else
-           { if(newSL > 0.0) newSL += pad; if(newTP > 0.0) newTP -= pad; }
-        }
-      else
-         if(!IsTransientTradeError(err))
-            return(false);
-      Sleep(50 + attempt * 50);
-     }
-   return(false);
-  }
-
-//+------------------------------------------------------------------+
-//|                                                                  |
-//+------------------------------------------------------------------+
-bool SafeOrderClose(int ticket, double lots)
-  {
-   for(int attempt = 0; attempt < 3; attempt++)
-     {
-      if(!OrderSelect(ticket, SELECT_BY_TICKET) || OrderCloseTime() > 0 ||
-         OrderSymbol() != Symbol() || OrderMagicNumber() != g_magic ||
-         !IsTradeContextUsable())
-         return(false);
-      RefreshRates();
-      double price = (OrderType() == OP_BUY) ? Bid : Ask;
-      ResetLastError();
-      if(OrderClose(ticket, lots, price, InpSlippage, clrYellow))
-        {
-         LogTrade("CLOSE", ticket, lots, price, 0.0, 0.0, "logical close");
-         return(true);
-        }
-      if(!IsTransientTradeError(GetLastError()))
-         return(false);
-      Sleep(50 + attempt * 50);
-     }
-   return(false);
-  }
-
-// Single non-blocking pass. If g_closeSidePending >= 0, only that side is closed.
-bool CloseAllOwnOrdersPass()
-  {
-   if(!IsTradeContextUsable())
-      return(false);
-   RefreshRates();
-   for(int i = OrdersTotal() - 1; i >= 0; i--)
-     {
-      if(!OrderSelect(i, SELECT_BY_POS, MODE_TRADES) || OrderSymbol() != Symbol() ||
-         OrderMagicNumber() != g_magic)
-         continue;
-      int type = OrderType();
-      if(type != OP_BUY && type != OP_SELL)
-         continue;
-      if(g_closeSidePending >= 0 && type != g_closeSidePending)
-         continue;
-      double price = (type == OP_BUY) ? Bid : Ask;
-      ResetLastError();
-      if(!OrderClose(OrderTicket(), OrderLots(), price, InpSlippage, clrYellow))
-        {
-         int err = GetLastError();
-         if(!IsTransientTradeError(err))
-            Print("CloseAll failed. Ticket=", OrderTicket(), " error=", err);
-        }
-      else
-         LogTrade("CLOSE", OrderTicket(), OrderLots(), price, 0.0, 0.0, "close pass");
-     }
-   RefreshCache();
-   if(g_closeSidePending >= 0)
-     {
-      // Side-close done when that side is empty
-      int remaining = (g_closeSidePending == OP_BUY) ? g_buyCount : g_sellCount;
-      if(remaining == 0)
-         g_closeSidePending = -1;
-      return(remaining == 0);
-     }
-   return(g_buyCount + g_sellCount == 0);
-  }
-
-//+------------------------------------------------------------------+
-//| UTILITY                                                           |
-//+------------------------------------------------------------------+
-bool IsTradeContextUsable()
-  {
-   if(IsTesting())
-      return(IsTradeAllowed());
-   if(IsTradeAllowed() && !IsTradeContextBusy())
-      return(true);
-   for(int waited = 0; waited < 1000 && IsTradeContextBusy(); waited += 50)
-      Sleep(50);
-   return(IsTradeAllowed() && !IsTradeContextBusy());
-  }
-
-//+------------------------------------------------------------------+
-//|                                                                  |
-//+------------------------------------------------------------------+
-bool IsTransientTradeError(int err)
-  {
-   switch(err)
-     {
-      case ERR_SERVER_BUSY:
-      case ERR_NO_CONNECTION:
-      case ERR_TRADE_TIMEOUT:
-      case ERR_PRICE_CHANGED:
-      case ERR_OFF_QUOTES:
-      case ERR_BROKER_BUSY:
-      case ERR_REQUOTE:
-      case ERR_TRADE_CONTEXT_BUSY:
-      case ERR_TOO_MANY_REQUESTS:
-         return(true);
-     }
-   return(false);
-  }
-
-//+------------------------------------------------------------------+
-//|                                                                  |
-//+------------------------------------------------------------------+
-bool IsWithinTradingHours()
-  {
-   if(InpStartTrade == InpEndTrade)
-      return(true);
-   int hour = TimeHour(TimeCurrent());
-   if(InpStartTrade < InpEndTrade)
-      return(hour >= InpStartTrade && hour < InpEndTrade);
-   return(hour >= InpStartTrade || hour < InpEndTrade);
-  }
-
-//+------------------------------------------------------------------+
-//|                                                                  |
-//+------------------------------------------------------------------+
-double CurrentSpreadPoints()
-  {
-   return((Ask - Bid) / Point);
-  }
-
-//+------------------------------------------------------------------+
-//|                                                                  |
-//+------------------------------------------------------------------+
-void ConformStops(int cmd, double &sl, double &tp)
-  {
-   if(cmd != OP_BUY && cmd != OP_SELL)
-      return;
-   double minDist = MathMax(MarketInfo(Symbol(), MODE_STOPLEVEL) * Point,
-                            MarketInfo(Symbol(), MODE_FREEZELEVEL) * Point);
-   if(cmd == OP_BUY)
-     {
-      if(sl > 0.0 && (Bid - sl) < minDist)
-         sl = Bid - minDist;
-      if(tp > 0.0 && (tp - Bid) < minDist)
-         tp = Bid + minDist;
-     }
-   else
-     {
-      if(sl > 0.0 && (sl - Ask) < minDist)
-         sl = Ask + minDist;
-      if(tp > 0.0 && (Ask - tp) < minDist)
-         tp = Ask - minDist;
-     }
-   sl = NormalizePrice(sl);
-   tp = NormalizePrice(tp);
-  }
-
-//+------------------------------------------------------------------+
-//|                                                                  |
-//+------------------------------------------------------------------+
-double NormalizePrice(double price)
-  {
-   return(price <= 0.0 ? 0.0 : NormalizeDouble(price, Digits));
-  }
-
-//+------------------------------------------------------------------+
-//|                                                                  |
-//+------------------------------------------------------------------+
-double NormalizeLotDown(double lot)
-  {
-   double step = MarketInfo(Symbol(), MODE_LOTSTEP);
-   if(step <= 0.0)
-      step = 0.01;
-   double result = MathFloor(lot / step + 1e-9) * step;
-   double maxLot = MarketInfo(Symbol(), MODE_MAXLOT);
-   if(maxLot > 0.0 && result > maxLot)
-      result = maxLot;
-   if(result < MarketInfo(Symbol(), MODE_MINLOT))
-      return(0.0);
-   return(NormalizeDouble(result, 8));
-  }
-
-//+------------------------------------------------------------------+
-//|                                                                  |
-//+------------------------------------------------------------------+
-int PositiveHash(string text)
-  {
-   uint hash = 5381;
-   int len = StringLen(text);
-   for(int i = 0; i < len; i++)
-      hash = hash * 33 + (uint)StringGetChar(text, i);
-   return((int)(hash & 0x7FFFFFFF));
-  }
-
-//+------------------------------------------------------------------+
-//|                                                                  |
-//+------------------------------------------------------------------+
-int GenerateMagicNumber(string seed)
-  {
-   int magic = PositiveHash(seed);
-   return(magic <= 0 ? 500000 + (MathAbs(magic) % 100000000) : magic);
-  }
-
-//+------------------------------------------------------------------+
-//|                                                                  |
-//+------------------------------------------------------------------+
-void WarnThrottled(string text)
-  {
-   if(TimeCurrent() - g_lastWarning < WARN_THROTTLE_SEC)
-      return;
-   g_lastWarning = TimeCurrent();
-   Print("WARN: ", text);
-  }
-
-//+------------------------------------------------------------------+
-//| JOURNAL                                                           |
-//+------------------------------------------------------------------+
-void LogTrade(string action, int ticket, double lots, double price,
-              double sl, double tp, string note)
-  {
-   if(!InpJournalEnabled)
-      return;
-   int handle = FileOpen(InpJournalFile, FILE_READ|FILE_WRITE|FILE_CSV|FILE_ANSI, ';');
-   if(handle == INVALID_HANDLE)
-      return;
-   FileSeek(handle, 0, SEEK_END);
-   if(FileSize(handle) == 0)
-      FileWrite(handle, "time","action","ticket","symbol","lots","price","sl","tp","balance","equity","note");
-   FileWrite(handle, TimeToString(TimeCurrent(), TIME_DATE|TIME_SECONDS), action,
-             IntegerToString(ticket), Symbol(), DoubleToString(lots, 2),
-             DoubleToString(price, Digits), DoubleToString(sl, Digits),
-             DoubleToString(tp, Digits), DoubleToString(AccountBalance(), 2),
-             DoubleToString(AccountEquity(), 2), note);
-   FileClose(handle);
-  }
-
-//+------------------------------------------------------------------+
-//| ENTRY FILTERS                                                     |
-//+------------------------------------------------------------------+
-bool IsTrendAligned(int cmd)
-  {
-   double ma = iMA(Symbol(), InpTrendTimeframe, InpTrendMA_Period, 0, InpTrendMA_Method, PRICE_CLOSE, 1);
-   double close = iClose(Symbol(), InpTrendTimeframe, 1);
-   if(ma <= 0.0 || close <= 0.0)
-      return(false);
-   bool maOk = (cmd == OP_BUY) ? (close > ma) : (close < ma);
-   if(!InpUseADXFilter)
-      return(maOk);
-   double adx = iADX(Symbol(), InpTrendTimeframe, InpADXPeriod, PRICE_CLOSE, MODE_MAIN, 1);
-   if(adx < InpADXThreshold)
-      return(false);
-   if(InpADXUseDI)
-     {
-      double diP = iADX(Symbol(), InpTrendTimeframe, InpADXPeriod, PRICE_CLOSE, MODE_PLUSDI, 1);
-      double diM = iADX(Symbol(), InpTrendTimeframe, InpADXPeriod, PRICE_CLOSE, MODE_MINUSDI, 1);
-      return(maOk && ((cmd == OP_BUY) ? (diP > diM) : (diM > diP)));
-     }
-   return(maOk);
-  }
-
-//+------------------------------------------------------------------+
-//| PERSISTENT-STATE TOUCH                                            |
-//+------------------------------------------------------------------+
-void TouchPersistentState()
-  {
-   static datetime lastTouch = 0;
-   if(TimeCurrent() - lastTouch < HEARTBEAT_TOUCH_SEC)
-      return;
-   lastTouch = TimeCurrent();
-   for(int i = 0; i < GlobalVariablesTotal(); i++)
-     {
-      string name = GlobalVariableName(i);
-      if(StringFind(name, g_prefix) == 0)
-         GlobalVariableSet(name, GlobalVariableGet(name));
-     }
-  }
-
-//+------------------------------------------------------------------+
-//| DASHBOARD                                                         |
-//+------------------------------------------------------------------+
-void UpdateDashboardThrottled()
-  {
-   if(!InpUseDashboard || TimeCurrent() - g_lastDashboard < DASHBOARD_THROTTLE)
-      return;
-   g_lastDashboard = TimeCurrent();
-   UpdateDashboard();
-  }
-
-//+------------------------------------------------------------------+
-//|                                                                  |
-//+------------------------------------------------------------------+
-string StateText(ENUM_EA_STATE s)
-  {
-   switch(s)
-     {
-      case EA_STARTING:
-         return("STARTING");
-      case EA_WAIT_ATR:
-         return("WAIT_ATR");
-      case EA_RUNNING:
-         return("RUNNING");
-      case EA_CLOSE_ALL_PENDING:
-         return("CLOSE_ALL");
-      case EA_DD_LATCHED:
-         return("DD_LATCHED");
-      case EA_PROTECTION_FAULT:
-         return("PROTECTION_FAULT");
-     }
-   return("?");
-  }
-
-//+------------------------------------------------------------------+
-//|                                                                  |
-//+------------------------------------------------------------------+
-void SetLabel(string id, int x, int y, string text, color clrText, int fontsize)
-  {
-   string obj = g_objPrefix + id;
-   if(ObjectFind(0, obj) < 0)
-     {
-      ObjectCreate(0, obj, OBJ_LABEL, 0, 0, 0);
-      ObjectSetInteger(0, obj, OBJPROP_CORNER, CORNER_LEFT_UPPER);
-      ObjectSetInteger(0, obj, OBJPROP_XDISTANCE, x);
-      ObjectSetInteger(0, obj, OBJPROP_YDISTANCE, y);
-      ObjectSetInteger(0, obj, OBJPROP_SELECTABLE, false);
-      ObjectSetInteger(0, obj, OBJPROP_HIDDEN, true);
-     }
-   ObjectSetInteger(0, obj, OBJPROP_FONTSIZE, fontsize);
-   ObjectSetInteger(0, obj, OBJPROP_COLOR, clrText);
-   ObjectSetString(0, obj, OBJPROP_TEXT, text);
-  }
-
-//+------------------------------------------------------------------+
-//|                                                                  |
-//+------------------------------------------------------------------+
-void UpdateDashboard()
-  {
-   if(!InpUseDashboard)
-      return;
-   int x = 12, y = 22, dy = 15, line = 0;
-   color stateClr = (g_state == EA_RUNNING) ? clrLime :
-                    (g_state == EA_WAIT_ATR ? clrYellow :
-                     (g_state == EA_CLOSE_ALL_PENDING ? clrOrange : clrRed));
-   double marginLevel = (AccountMargin() > 0.0) ? AccountEquity() / AccountMargin() * 100.0 : 0.0;
-
-   SetLabel("00", x, y + dy*line++, "HOKKY V5.01 HEDGE | Magic " + IntegerToString(g_magic) +
-            " | " + Symbol() + " M" + IntegerToString(Period()) +
-            " | Hedge=" + (InpHedgeMode ? "ON" : "OFF"), clrWhite, 9);
-   SetLabel("01", x, y + dy*line++, "State: " + StateText(g_state) + " - " + g_stateReason, stateClr, 9);
-   SetLabel("02", x, y + dy*line++, "ATR(" + IntegerToString(InpATRPeriod) + "): " +
-            (g_atrValid ? DoubleToString(g_atr, Digits) : "INVALID") +
-            " spread: " + DoubleToString(CurrentSpreadPoints(), 1), clrSilver, 9);
-   SetLabel("03", x, y + dy*line++, "BUY  n=" + IntegerToString(g_buyCount) +
-            " lots=" + DoubleToString(g_buyLots, 2) +
-            " avg=" + DoubleToString(g_buyAvg, Digits) +
-            " PL=" + DoubleToString(g_buyPL, 2), clrDodgerBlue, 9);
-   SetLabel("04", x, y + dy*line++, "SELL n=" + IntegerToString(g_sellCount) +
-            " lots=" + DoubleToString(g_sellLots, 2) +
-            " avg=" + DoubleToString(g_sellAvg, Digits) +
-            " PL=" + DoubleToString(g_sellPL, 2), clrTomato, 9);
-   SetLabel("05", x, y + dy*line++, "Net Float: " + DoubleToString(g_ownFloatingPL, 2) +
-            " basket #" + IntegerToString(g_basketId) +
-            (g_basketActive ? " active" : " idle"), clrSilver, 9);
-   SetLabel("06", x, y + dy*line++, "Session DD: " + DoubleToString(g_sessionDDPct, 2) +
-            "% / " + DoubleToString(InpMaxSessionDDPct, 1) +
-            "%  DD: " + DoubleToString(InpMaxDrawdownPct, 1) + "%",
-            (g_sessionDDPct > 0.7 * InpMaxSessionDDPct ? clrOrange : clrSilver), 9);
-   SetLabel("07", x, y + dy*line++, "Margin: " +
-            (marginLevel > 0.0 ? DoubleToString(marginLevel, 1) + "%" : "n/a") +
-            " free: " + DoubleToString(AccountFreeMargin(), 2), clrSilver, 9);
-   SetLabel("08", x, y + dy*line++, "Next lot: " + DoubleToString(g_nextRecoveryLot, 2) +
-            " mult: " + DoubleToString(InpMultiplier, 2) +
-            " maxLvl: " + IntegerToString(InpMaxLevel) +
-            (InpHaltAddonsWhenCapped ? " haltCap" : ""), clrSilver, 9);
-   SetLabel("09", x, y + dy*line++, "Trail: " + (InpUseTrailingStop ? "ON" : "OFF") +
-            " | HedgeOffset: " + (InpUseHedgeOffset ? "ON" : "OFF") +
-            " | latch: " + (IsEquityStopLatched() ? "ACTIVE" : "clear"),
-            IsEquityStopLatched() ? clrRed : clrSilver, 9);
-   SetLabel("10", x, y + dy*line++, "Not financial advice - demo-test before live use.", clrGray, 8);
-   ChartRedraw();
-  }
-
-//+------------------------------------------------------------------+
-//|                                                                  |
-//+------------------------------------------------------------------+
-void DeleteOwnObjects()
-  {
-   for(int i = ObjectsTotal() - 1; i >= 0; i--)
-     {
-      string name = ObjectName(i);
-      if(StringFind(name, g_objPrefix) == 0)
-         ObjectDelete(name);
-     }
+   g_app.OnTimerTick();
   }
 //+------------------------------------------------------------------+
 //+------------------------------------------------------------------+
